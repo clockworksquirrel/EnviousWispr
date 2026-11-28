@@ -4,6 +4,7 @@ import EnviousWisprModelDelivery
 import EnviousWisprPipeline
 import EnviousWisprServices
 import Foundation
+import os
 
 /// Builds the Whisper engine's delivery wiring in ONE place (#1386 PR-2; #3735: transcribe.cpp):
 /// the one shipped backend, the migration from the retired WhisperKit models, the setup
@@ -41,12 +42,9 @@ enum WhisperDeliveryWiring {
     // setting takes effect on relaunch).
     let customModelName = customModelPath().map { WhisperDeliveryWiring.customName(for: $0) }
     if let customPath = customModelPath() {
-      NSLog("EnviousWispr: Whisper custom model in use: %@", customPath)
-      Task {
-        await AppLogger.shared.log(
-          "Whisper custom model in use: \(customPath)", level: .info,
-          category: "WhisperCustomModel")
-      }
+      customModelLog.notice("custom model set: \(customPath, privacy: .public)")
+    } else {
+      customModelLog.notice("no custom model (key unset or file missing)")
     }
     let modelPath = registration.flatMap { registration in
       registration.manifest.resolvedEntrypointPath.map {
@@ -65,7 +63,10 @@ enum WhisperDeliveryWiring {
       modelVariant: registration?.manifest.identity.variant ?? "",
       admittedModelPath: { [weak handle] in
         // Local build: a user-chosen GGUF (`whisper.customModelPath`) wins when it exists.
-        if let custom = WhisperDeliveryWiring.customModelPath() { return custom }
+        if let custom = WhisperDeliveryWiring.customModelPath() {
+          customModelLog.notice("loading custom model: \(custom, privacy: .public)")
+          return custom
+        }
         guard let handle, let modelPath, await handle.isAdmitted() else { return nil }
         return modelPath
       },
@@ -158,7 +159,10 @@ enum WhisperDeliveryWiring {
       engineMutationScope: engineMutationScope,
       readAvailability: { [weak handle] in
         // Local build: a present custom model is ready without any delivery admission.
-        if WhisperDeliveryWiring.customModelPath() != nil { return .ready }
+        if WhisperDeliveryWiring.customModelPath() != nil {
+          customModelLog.notice("availability: ready (custom model)")
+          return .ready
+        }
         guard let handle else { return .notDownloaded }
         if await handle.isAdmitted() { return .ready }
         // A crash between the promote and the marker write leaves a complete, hash-valid
@@ -285,7 +289,10 @@ enum WhisperDeliveryWiring {
       backend: backend, migration: migration, setupService: setupService, removal: removal,
       admittedModelPath: { [weak handle] in
         // Local build: a user-chosen GGUF (`whisper.customModelPath`) wins when it exists.
-        if let custom = WhisperDeliveryWiring.customModelPath() { return custom }
+        if let custom = WhisperDeliveryWiring.customModelPath() {
+          customModelLog.notice("loading custom model: \(custom, privacy: .public)")
+          return custom
+        }
         guard let handle, let modelPath, await handle.isAdmitted() else { return nil }
         return modelPath
       },
@@ -363,6 +370,10 @@ extension WhisperDeliveryWiring {
     migration?.permitsAdoption(of: .dictation) ?? false
   }
 }
+
+/// Local build: one log category for the custom-model override, public so `log show` reads it:
+/// `log show --last 10m --predicate 'category == "WhisperCustomModel"'`
+private let customModelLog = Logger(subsystem: "com.enviouswispr.app", category: "WhisperCustomModel")
 
 /// The Remove drain's engine-unload step, assigned once the driver exists. Awaited BEFORE the
 /// delivery deletion, so no loaded model is unlinked underneath its engine.
