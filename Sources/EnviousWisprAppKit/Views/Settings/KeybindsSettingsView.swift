@@ -96,6 +96,11 @@ enum KeybindsSettingsCopy {
   static let recordTitle: LocalizedStringResource = "Start / stop recording"
   static let recordShort: LocalizedStringResource = "Click Change to choose the keys you use."
   static let recordHelp: LocalizedStringResource = "This keybind starts and stops recording."
+  static let stickyTapTitle: LocalizedStringResource = "Sticky Keys: one tap starts and stops"
+  static let stickyTapHelp: LocalizedStringResource =
+    "For Sticky Keys users. Each tap of this key starts or stops recording, and it no longer sticks to the next key you type. Sticky Keys treats the left and right keys as one, so either side works."
+  static let stickyTapSuggestion: LocalizedStringResource =
+    "Sticky Keys is on. Turn this on so one tap of this key starts and stops recording."
   static let cancelTitle: LocalizedStringResource = "Cancel recording"
   static let cancelShort: LocalizedStringResource = "Cancels the current recording."
   // The setting is frozen at recording start, so the help never tracks the live toggle.
@@ -223,6 +228,14 @@ private struct KeybindSettingsRow: View {
       }
     }
     .rowStatus {
+      // Only where it can matter: a bare-modifier record key in toggle mode, and only once Sticky
+      // Keys is on or the tap already is, so the page is unchanged for everyone else.
+      if role == .record, settings.recordingMode == .toggle,
+        settings.shortcutBindings.record.isBareModifier,
+        settings.stickyKeysModifierTap || StickyKeysStatus.isOn
+      {
+        StickyKeysTapControl()
+      }
       if let taker = ShortcutMatcher.displacingRole(of: role, in: settings.shortcutBindings) {
         Text(Self.notActiveMessage(taker: taker, bindings: settings.shortcutBindings))
           .font(.stRowHelper).foregroundStyle(.stAccent)
@@ -239,6 +252,50 @@ private struct KeybindSettingsRow: View {
         .fixedSize(horizontal: false, vertical: true)
       }
     }
+  }
+}
+
+// MARK: - Sticky Keys
+
+/// The Sticky Keys tap, under a bare-modifier record keybind in toggle mode. With macOS Sticky Keys
+/// on, a lone modifier latches instead of pressing and releasing, and Sticky Keys reports a
+/// right-hand modifier as the left-hand one, so the keybind on its own toggles on one tap in three
+/// or not at all (`KeyboardListenerIngress`, "Sticky Keys tap"). Shown while Sticky Keys is on,
+/// with a suggestion until the tap is turned on, and while the tap is on.
+private struct StickyKeysTapControl: View {
+  @Environment(SettingsManager.self) private var settings
+  @State private var stickyKeysOn = StickyKeysStatus.isOn
+
+  var body: some View {
+    @Bindable var settings = settings
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 8) {
+        Text(KeybindsSettingsCopy.stickyTapTitle)
+          .font(.stRowHelper).foregroundStyle(.stTextPrimary)
+        Spacer(minLength: 8)
+        Toggle("", isOn: $settings.stickyKeysModifierTap)
+          .labelsHidden()
+          .toggleStyle(BrandedToggleStyle())
+          .fixedSize()
+          .accessibilityLabel(Text(KeybindsSettingsCopy.stickyTapTitle))
+      }
+      Text(
+        stickyKeysOn && !settings.stickyKeysModifierTap
+          ? KeybindsSettingsCopy.stickyTapSuggestion : KeybindsSettingsCopy.stickyTapHelp
+      )
+      .font(.stRowHelper).foregroundStyle(.stTextTertiary)
+      .fixedSize(horizontal: false, vertical: true)
+    }
+    .onAppear { stickyKeysOn = StickyKeysStatus.isOn }
+  }
+}
+
+/// Whether macOS Sticky Keys is on (System Settings, Accessibility, Keyboard). Best effort: a value
+/// that cannot be read counts as off, which only hides a suggestion.
+enum StickyKeysStatus {
+  static var isOn: Bool {
+    CFPreferencesCopyAppValue("stickyKey" as CFString, "com.apple.universalaccess" as CFString)
+      as? Bool ?? false
   }
 }
 

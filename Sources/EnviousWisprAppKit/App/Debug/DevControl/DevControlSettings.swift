@@ -60,7 +60,8 @@
       .copyLastModifiers, .toggleKeyCode, .toggleModifiers, .pushToTalkKeyCode,
       .pushToTalkModifiers, .modelUnloadPolicy, .localPolishUnloadPolicy, .restoreClipboardAfterPaste,
       .keepDictationsOutOfClipboardHistory, .quickAddClipboardFallback, .smartInsertion,
-      .escapeRecoveryEnabled, .wordCorrectionEnabled, .fillerRemovalEnabled,
+      .escapeRecoveryEnabled, .stickyKeysModifierTap, .wordCorrectionEnabled,
+      .fillerRemovalEnabled,
       .emojiFormatterEnabled, .spokenPunctuation, .casualModeEnabled, .crashRecoveryEnabled,
       .shareUsageMetrics, .sendCrashReports, .contactsSyncOnLaunchEnabled, .isDebugModeEnabled,
       .debugLogLevel, .whisperKitLanguage, .languageMode,
@@ -97,7 +98,7 @@
         .meetingCallNoCounts, .meetingCallFirstTipShown, .meetingLanguageMode,
         .meetingTranscriptEngine, .meetingLiveWordsEngine, .meetingLiveWordsLanguage, .vadAutoStop, .silentMicWarnings, .modelUnloadPolicy, .localPolishUnloadPolicy,
         .restoreClipboardAfterPaste, .keepDictationsOutOfClipboardHistory,
-        .quickAddClipboardFallback, .smartInsertion, .escapeRecoveryEnabled,
+        .quickAddClipboardFallback, .smartInsertion, .escapeRecoveryEnabled, .stickyKeysModifierTap,
         .wordCorrectionEnabled, .fillerRemovalEnabled, .emojiFormatterEnabled,
         .casualModeEnabled, .shareUsageMetrics, .sendCrashReports, .contactsSyncOnLaunchEnabled,
         .isDebugModeEnabled, .debugLogLevel, .useStreamingASR,
@@ -191,6 +192,7 @@
       case .quickAddClipboardFallback: return settings.quickAddClipboardFallback
       case .smartInsertion: return settings.smartInsertion
       case .escapeRecoveryEnabled: return settings.escapeRecoveryEnabled
+      case .stickyKeysModifierTap: return settings.stickyKeysModifierTap
       case .wordCorrectionEnabled: return settings.wordCorrectionEnabled
       case .fillerRemovalEnabled: return settings.fillerRemovalEnabled
       case .emojiFormatterEnabled: return settings.emojiFormatterEnabled
@@ -403,6 +405,8 @@
         return set(Codec.bool(value)) { settings.smartInsertion = $0 }
       case .escapeRecoveryEnabled:
         return set(Codec.bool(value)) { settings.escapeRecoveryEnabled = $0 }
+      case .stickyKeysModifierTap:
+        return set(Codec.bool(value)) { settings.stickyKeysModifierTap = $0 }
       case .wordCorrectionEnabled:
         return set(Codec.bool(value)) { settings.wordCorrectionEnabled = $0 }
       case .fillerRemovalEnabled:
@@ -658,7 +662,8 @@
         .vadEnergyGate, .onboardingState, .hasCompletedOnboarding, .pushToTalkKeyCode,
         .pushToTalkModifiers, .modelUnloadPolicy, .localPolishUnloadPolicy, .restoreClipboardAfterPaste,
         .keepDictationsOutOfClipboardHistory, .quickAddClipboardFallback, .smartInsertion,
-        .escapeRecoveryEnabled, .wordCorrectionEnabled, .fillerRemovalEnabled,
+        .escapeRecoveryEnabled, .stickyKeysModifierTap, .wordCorrectionEnabled,
+        .fillerRemovalEnabled,
         .emojiFormatterEnabled, .casualModeEnabled, .crashRecoveryEnabled, .shareUsageMetrics,
         .sendCrashReports, .contactsSyncOnLaunchEnabled, .isDebugModeEnabled,
         .debugLogLevel, .whisperKitLanguage, .useStreamingASR,

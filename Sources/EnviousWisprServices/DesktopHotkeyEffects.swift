@@ -58,10 +58,16 @@ package struct DesktopHotkeyEvent: Sendable {
 /// the event continues to the system unchanged. `consume` is the one exception, used only for a
 /// Space press the policy accepted as a hands-free lock (and the repeats and key-up of that same
 /// press), so the app being dictated into never receives it. Only key events can be consumed;
-/// modifier changes and recovery notices always pass.
+/// modifier changes and recovery notices always pass, except under the Sticky Keys tap below.
+///
+/// The Sticky Keys tap (`KeyboardListenerIngress.setStickyKeysTap`) consumes the record key's own
+/// modifier changes, and passes ordinary keys with that modifier family's flags removed while
+/// Sticky Keys holds it latched, so the record key never sticks to the next key the user types.
 package enum KeyboardEventDisposition: Sendable, Equatable {
   case pass
   case consume
+  /// Pass the event with these `CGEventFlags` bits cleared.
+  case passStrippingFlags(UInt64)
 }
 
 /// One keyboard event as the listener's event tap saw it, already decoded (#3544 P2).

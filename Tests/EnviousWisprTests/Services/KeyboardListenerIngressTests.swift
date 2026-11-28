@@ -1296,4 +1296,117 @@ struct KeyboardListenerIngressTests {
     #expect(rig.effects == ["start", "holdStop"], "the Space locked a take whose key was up")
     #expect(!rig.engine.snapshot.isLocked)
   }
+
+  // MARK: - Sticky Keys tap
+
+  nonisolated private static let leftOption = ModifierKeyCodes.leftOption
+  /// Option's flag and both side bits: what the tap strips from a key typed while Option is
+  /// latched.
+  nonisolated private static let optionBits =
+    UInt64(NSEvent.ModifierFlags.option.rawValue) | 0x20 | 0x40
+
+  /// A toggle-mode rig, record on bare Right Option, with the Sticky Keys tap on.
+  private func stickyRig() -> Rig {
+    let rig = Rig(mode: .toggle)
+    rig.ingress.setStickyKeysTap(true)
+    return rig
+  }
+
+  private func modifier(
+    _ rig: Rig, _ code: UInt16, held: Set<UInt16>, at t: TimeInterval
+  ) async -> KeyboardEventDisposition {
+    await rig.answer(
+      KeyEventValue(
+        kind: .flagsChanged, keyCode: code, rawFlags: ListenerKeyboard.rawFlags(held),
+        timestamp: 500 + t), at: t)
+  }
+
+  private func letter(
+    _ rig: Rig, _ kind: KeyEventValue.Kind, held: Set<UInt16>, at t: TimeInterval
+  ) async -> KeyboardEventDisposition {
+    await rig.answer(
+      KeyEventValue(
+        kind: kind, keyCode: 0, rawFlags: ListenerKeyboard.rawFlags(held), timestamp: 500 + t),
+      at: t)
+  }
+
+  private func recordToggles(_ rig: Rig) -> [KeyboardListenerIngress.MainEdge] {
+    rig.mainEdges.withLock { $0 }.filter { $0.role == .record && $0.isPress }
+  }
+
+  @Test("Sticky Keys: three taps of Right Option, sent as Left Option down, down, up, toggle three times")
+  func stickyKeysEveryTapToggles() async {
+    let rig = stickyRig()
+    // Sticky Keys rewrites Right Option as Left Option. Tap 1 latches (key-down only), tap 2 locks
+    // (key-down only), tap 3 releases (key-up only).
+    #expect(await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0) == .consume)
+    #expect(await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 1) == .consume)
+    #expect(await modifier(rig, Self.leftOption, held: [], at: 2) == .consume)
+    let toggles = recordToggles(rig)
+    #expect(toggles.count == 3)
+    #expect(toggles.allSatisfy { $0.keyCode == Self.option && $0.installation == 7 })
+    #expect(rig.mainEdges.withLock { $0 }.count == 3, "a release reached main as well")
+  }
+
+  @Test("Sticky Keys tap with Sticky Keys off: a normal tap toggles once, its release nothing")
+  func stickyTapNormalTapTogglesOnce() async {
+    let rig = stickyRig()
+    _ = await modifier(rig, Self.option, held: [Self.option], at: 0)
+    _ = await modifier(rig, Self.option, held: [], at: 0.2)
+    _ = await modifier(rig, Self.option, held: [Self.option], at: 1)
+    _ = await modifier(rig, Self.option, held: [], at: 1.2)
+    #expect(recordToggles(rig).count == 2)
+  }
+
+  @Test("a latched record key comes off the next keystroke, and the release Sticky Keys sends after it toggles nothing")
+  func stickyTapStripsTheLatchedKey() async {
+    let rig = stickyRig()
+    _ = await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0)
+    #expect(
+      await letter(rig, .keyDown, held: [Self.leftOption], at: 0.5)
+        == .passStrippingFlags(Self.optionBits))
+    #expect(
+      await letter(rig, .keyUp, held: [Self.leftOption], at: 0.6)
+        == .passStrippingFlags(Self.optionBits))
+    // Sticky Keys lets the latched key go after the ordinary key's key-up.
+    _ = await modifier(rig, Self.leftOption, held: [], at: 0.61)
+    #expect(recordToggles(rig).count == 1)
+    #expect(await letter(rig, .keyDown, held: [], at: 1) == .pass)
+  }
+
+  @Test("an ordinary key without the family's flag proves it up, so a missed release strips nothing more")
+  func stickyTapRepairsAMissedRelease() async {
+    let rig = stickyRig()
+    _ = await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0)
+    #expect(await letter(rig, .keyDown, held: [], at: 1) == .pass)
+    #expect(await letter(rig, .keyDown, held: [Self.leftOption], at: 2) == .pass)
+  }
+
+  @Test("a second toggle inside the debounce is dropped")
+  func stickyTapDebounce() async {
+    let rig = stickyRig()
+    _ = await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0)
+    _ = await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0.05)
+    #expect(recordToggles(rig).count == 1)
+  }
+
+  @Test("push-to-talk ignores the Sticky Keys tap: the record key still holds, and nothing is consumed")
+  func stickyTapLeavesPushToTalkAlone() async {
+    let rig = Rig()
+    rig.ingress.setStickyKeysTap(true)
+    #expect(await modifier(rig, Self.option, held: [Self.option], at: 0) == .pass)
+    #expect(rig.effects == ["start"])
+    #expect(recordToggles(rig).isEmpty)
+  }
+
+  @Test("with the tap off, Left Option is not the Right Option record key, as before")
+  func stickyTapOffKeepsSides() async {
+    let rig = stickyRig()
+    rig.ingress.setStickyKeysTap(false)
+    #expect(await modifier(rig, Self.leftOption, held: [Self.leftOption], at: 0) == .pass)
+    #expect(recordToggles(rig).isEmpty)
+    _ = await modifier(rig, Self.leftOption, held: [], at: 0.2)
+    _ = await modifier(rig, Self.option, held: [Self.option], at: 1)
+    #expect(recordToggles(rig).count == 1)
+  }
 }

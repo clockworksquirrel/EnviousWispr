@@ -231,6 +231,22 @@ struct SettingsDefaultsRoutingTests {
       "missing from unified keys means it never migrates to the shared suite (#923)")
   }
 
+  @Test("the Sticky Keys tap ships off, persists ON and belongs to unified defaults")
+  func stickyKeysModifierTapPersistsOn() {
+    let suite = Self.freshSuite()
+    let settings = SettingsManager(defaults: suite)
+
+    #expect(settings.stickyKeysModifierTap == false, "ships off: only Sticky Keys users need it")
+
+    settings.stickyKeysModifierTap = true
+
+    #expect(suite.object(forKey: "stickyKeysModifierTap") as? Bool == true)
+    #expect(SettingsManager(defaults: suite).stickyKeysModifierTap == true)
+    #expect(
+      SettingsManager.unifiedDefaultsKeys.filter { $0 == "stickyKeysModifierTap" }.count == 1,
+      "missing from unified keys means it never migrates to the shared suite (#923)")
+  }
+
   @Test("Escape Recovery change emits its SettingKey exactly once")
   func escapeRecoveryNotifies() {
     let settings = SettingsManager(defaults: Self.freshSuite())

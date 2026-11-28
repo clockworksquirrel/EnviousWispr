@@ -306,6 +306,8 @@ final class PipelineSettingsSync {
       onSelectedBackendChanged()
     case .recordingMode:
       hotkeyService.recordingMode = settings.recordingMode
+    case .stickyKeysModifierTap:
+      hotkeyService.stickyKeysModifierTap = settings.stickyKeysModifierTap
     case .llmProvider:
       onWordCheckInputsChanged()
       syncEGOneLearnedWordChecker()

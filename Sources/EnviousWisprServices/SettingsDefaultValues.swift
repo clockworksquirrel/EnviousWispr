@@ -130,6 +130,10 @@ enum SettingsDefaultValues {
   /// the pill offers the recovery rather than performing it.
   static let escapeRecoveryEnabled = true
 
+  /// Off: only Sticky Keys users need it, and it gives the record key's whole modifier family
+  /// (both sides) to recording.
+  static let stickyKeysModifierTap = false
+
   static let wordCorrectionEnabled = true
   static let fillerRemovalEnabled = true
   // #636: opt-in launch re-scan of Contacts (add-only). Default OFF — the

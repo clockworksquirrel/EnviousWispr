@@ -117,6 +117,12 @@ package struct KeyStateTracker: Equatable, Sendable {
     return .unknown
   }
 
+  /// Both side bits of `key`'s modifier family (left and right Option for either Option key), or
+  /// 0 for a key without side bits (Globe).
+  package static func familySideBits(forKey key: UInt16) -> UInt64 {
+    sideMasks[key]?.family ?? 0
+  }
+
   private static let sideMasks: [UInt16: (own: UInt64, family: UInt64)] = {
     let control: (left: UInt64, right: UInt64) = (0x0000_0001, 0x0000_2000)
     let shift: (left: UInt64, right: UInt64) = (0x0000_0002, 0x0000_0004)

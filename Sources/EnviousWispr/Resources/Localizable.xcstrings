@@ -2,6 +2,28 @@
   "sourceLanguage" : "en",
   "strings" : {
     "" : {},
+    "For Sticky Keys users. Each tap of this key starts or stops recording, and it no longer sticks to the next key you type. Sticky Keys treats the left and right keys as one, so either side works." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Für die Einfingerbedienung. Jedes Tippen auf diese Taste startet oder stoppt die Aufnahme, und sie bleibt nicht mehr an der nächsten Taste hängen, die du drückst. Die Einfingerbedienung behandelt die linke und die rechte Taste als eine, daher funktionieren beide Seiten."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pour les utilisateurs des touches rémanentes. Chaque appui sur cette touche démarre ou arrête l’enregistrement, et elle ne reste plus collée à la touche suivante que vous tapez. Les touches rémanentes traitent les touches gauche et droite comme une seule, donc les deux côtés fonctionnent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Para quienes usan Teclas persistentes. Cada pulsación de esta tecla inicia o detiene la grabación, y ya no se queda pegada a la siguiente tecla que escribas. Teclas persistentes trata las teclas izquierda y derecha como una sola, así que funciona cualquiera de los dos lados."
+          }
+        }
+      }
+    },
     "If your microphone sends only silence while you dictate, the pill shows a notice after a few seconds, and a stronger one after 15 seconds. Dictation keeps recording either way; to stop recording when you pause, use Stop recording on silence." : {
       "comment" : "Microphone settings: explains the silent-microphone notice. Names the separate auto-stop setting by its English title; translate that title exactly as the app's own label for it.",
       "localizations" : {
@@ -44,6 +66,50 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Muestra un aviso en la píldora de grabación cuando no llega sonido."
+          }
+        }
+      }
+    },
+    "Sticky Keys is on. Turn this on so one tap of this key starts and stops recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Einfingerbedienung ist aktiv. Schalte dies ein, damit ein Tippen auf diese Taste die Aufnahme startet und stoppt."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les touches rémanentes sont activées. Activez cette option pour qu’un appui sur cette touche démarre et arrête l’enregistrement."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teclas persistentes está activado. Activa esta opción para que una pulsación de esta tecla inicie y detenga la grabación."
+          }
+        }
+      }
+    },
+    "Sticky Keys: one tap starts and stops" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einfingerbedienung: Einmal tippen startet und stoppt"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Touches rémanentes : un appui démarre et arrête"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teclas persistentes: una pulsación inicia y detiene"
           }
         }
       }

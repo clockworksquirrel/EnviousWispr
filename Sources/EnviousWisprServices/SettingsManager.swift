@@ -87,6 +87,8 @@ public final class SettingsManager {
     case quickAddClipboardFallback
     case smartInsertion
     case escapeRecoveryEnabled
+    /// Sticky Keys compatible record key: each tap of a bare-modifier record key toggles.
+    case stickyKeysModifierTap
     case wordCorrectionEnabled
     case fillerRemovalEnabled
     case emojiFormatterEnabled
@@ -183,7 +185,7 @@ public final class SettingsManager {
     "pasteLastKeyCode", "pasteLastModifiersRaw", "copyLastKeyCode", "copyLastModifiersRaw",
     "pushToTalkKeyCode", "pushToTalkModifiersRaw", "modelUnloadPolicy", "localPolishUnloadPolicy",
     "restoreClipboardAfterPaste", "keepDictationsOutOfClipboardHistory", "quickAddClipboardFallback",
-    "smartInsertion", "escapeRecoveryEnabled",
+    "smartInsertion", "escapeRecoveryEnabled", "stickyKeysModifierTap",
     "wordCorrectionEnabled",
     "fillerRemovalEnabled", "emojiFormatterEnabled", "spokenPunctuationEnabled",
     "spokenPunctuationStartWords", "spokenPunctuationEnglishPeriodWord", "casualModeEnabled",
@@ -1374,6 +1376,18 @@ public final class SettingsManager {
     }
   }
 
+  /// Sticky Keys compatible record key. With macOS Sticky Keys on, a lone modifier latches
+  /// instead of giving a press and release, so a bare-modifier record key in toggle mode only
+  /// toggles on some taps and sticks to the next key typed. On: every tap toggles, and the
+  /// modifier is kept off the next keystroke (`KeyboardListenerIngress`, "Sticky Keys tap").
+  /// Applies live; default off.
+  public var stickyKeysModifierTap: Bool {
+    didSet {
+      defaults.set(stickyKeysModifierTap, forKey: "stickyKeysModifierTap")
+      onChange?(.stickyKeysModifierTap)
+    }
+  }
+
   public var wordCorrectionEnabled: Bool {
     didSet {
       defaults.set(wordCorrectionEnabled, forKey: "wordCorrectionEnabled")
@@ -2294,6 +2308,9 @@ public final class SettingsManager {
     escapeRecoveryEnabled =
       defaults.object(forKey: "escapeRecoveryEnabled") as? Bool
       ?? SettingsDefaultValues.escapeRecoveryEnabled
+    stickyKeysModifierTap =
+      defaults.object(forKey: "stickyKeysModifierTap") as? Bool
+      ?? SettingsDefaultValues.stickyKeysModifierTap
     wordCorrectionEnabled =
       defaults.object(forKey: "wordCorrectionEnabled") as? Bool
       ?? SettingsDefaultValues.wordCorrectionEnabled

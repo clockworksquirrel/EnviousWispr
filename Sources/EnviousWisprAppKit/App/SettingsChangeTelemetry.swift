@@ -52,6 +52,8 @@ enum SettingsProjection {
     // off, and whether anyone turns it on decides whether the rest of it earns
     // its keep. On/off only — a shape, never content.
     case escapeRecovery = "escape_recovery"
+    /// On/off only, like Escape Recovery: whether Sticky Keys users find and keep it.
+    case stickyKeysModifierTap = "sticky_keys_modifier_tap"
     case wordCorrection = "word_correction"
     case fillerRemoval = "filler_removal"
     case contactsSync = "contacts_sync"
@@ -206,6 +208,7 @@ enum SettingsProjection {
     case .quickAddClipboardFallback: return [.quickAddClipboardFallback]
     case .smartInsertion: return [.smartInsertion]
     case .escapeRecoveryEnabled: return [.escapeRecovery]
+    case .stickyKeysModifierTap: return [.stickyKeysModifierTap]
     case .wordCorrectionEnabled: return [.wordCorrection]
     case .fillerRemovalEnabled: return [.fillerRemoval]
     case .contactsSyncOnLaunchEnabled: return [.contactsSync]
@@ -340,6 +343,7 @@ enum SettingsProjection {
     case .quickAddClipboardFallback: return onOff(settings.quickAddClipboardFallback)
     case .smartInsertion: return onOff(settings.smartInsertion)
     case .escapeRecovery: return onOff(settings.escapeRecoveryEnabled)
+    case .stickyKeysModifierTap: return onOff(settings.stickyKeysModifierTap)
     case .wordCorrection: return onOff(settings.wordCorrectionEnabled)
     case .fillerRemoval: return onOff(settings.fillerRemovalEnabled)
     case .contactsSync: return onOff(settings.contactsSyncOnLaunchEnabled)

@@ -78,6 +78,7 @@ final class HotkeyController {
     hotkeyService.copyLastModifiers = settings.copyLastModifiers
     hotkeyService.toggleKeyCode = settings.toggleKeyCode
     hotkeyService.toggleModifiers = settings.toggleModifiers
+    hotkeyService.stickyKeysModifierTap = settings.stickyKeysModifierTap
     hotkeyService.onToggleRecording = { [weak starter] in
       guard let starter else {
         Self.reportNilCollaborator(callback: "onToggleRecording")

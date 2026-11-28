@@ -13,8 +13,10 @@ import os
 ///
 /// **What the callback may do.** Decode primitive fields, call the sink synchronously, return the
 /// event. Nothing that can wait: no main hop, no `Task`, no logging, no formatting. The event is
-/// returned unchanged, with one exception: a keyDown or keyUp the sink answers `.consume` is
-/// deleted (#3517, the Space that locked a held take). Carbon owns registered chords (#3544 P5
+/// returned unchanged, with two exceptions: an event the sink answers `.consume` is deleted (#3517,
+/// the Space that locked a held take; the Sticky Keys tap's own modifier changes), and a keyDown
+/// or keyUp it answers `.passStrippingFlags` loses those flag bits (the Sticky Keys tap keeps a
+/// latched record key off the next keystroke). Carbon owns registered chords (#3544 P5
 /// D5). Mask: `flagsChanged`, plus `keyDown` and `keyUp` from P4 (plan §3.1) for the
 /// other-key rule; an ordinary key's code and flags reach the sink and go no further than the
 /// ingress's local key state.
@@ -475,12 +477,12 @@ private func keyboardTapCallback(
   #endif
   switch type {
   case .flagsChanged:
-    // A modifier change is never consumed.
-    _ = listener.deliver(event, kind: .flagsChanged)
+    // Consumed only by the Sticky Keys tap, for the record key's own modifier family.
+    if applyDisposition(listener.deliver(event, kind: .flagsChanged), to: event) { return nil }
   case .keyDown:
-    if listener.deliver(event, kind: .keyDown) == .consume { return nil }
+    if applyDisposition(listener.deliver(event, kind: .keyDown), to: event) { return nil }
   case .keyUp:
-    if listener.deliver(event, kind: .keyUp) == .consume { return nil }
+    if applyDisposition(listener.deliver(event, kind: .keyUp), to: event) { return nil }
   case .tapDisabledByTimeout, .tapDisabledByUserInput:
     listener.recoverFromDisable()
   default:
@@ -489,4 +491,18 @@ private func keyboardTapCallback(
   // Pass the event through unless the policy consumed it above; Carbon owns registered chords
   // (#3544 P5 D5).
   return Unmanaged.passUnretained(event)
+}
+
+/// Apply the sink's answer to the event in place. True when the event is to be deleted. Field
+/// writes only: nothing here can wait.
+private func applyDisposition(_ disposition: KeyboardEventDisposition, to event: CGEvent) -> Bool {
+  switch disposition {
+  case .pass:
+    return false
+  case .consume:
+    return true
+  case .passStrippingFlags(let bits):
+    event.flags = CGEventFlags(rawValue: event.flags.rawValue & ~bits)
+    return false
+  }
 }

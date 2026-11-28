@@ -297,6 +297,16 @@ public final class HotkeyService {
     }
   }
 
+  /// Sticky Keys compatible record key: a bare-modifier record key in toggle mode toggles on each
+  /// tap of its modifier family, and that modifier never sticks to the next key
+  /// (`KeyboardListenerIngress`, "Sticky Keys tap"). Applies to the live listener at once.
+  public var stickyKeysModifierTap = false {
+    didSet {
+      guard stickyKeysModifierTap != oldValue else { return }
+      keyboardListenerIngress?.setStickyKeysTap(stickyKeysModifierTap)
+    }
+  }
+
   /// Key code for the cancel hotkey. Escape.
   public var cancelKeyCode: UInt16 = ShortcutRole.cancel.defaultKeyCode {
     didSet {
@@ -1403,7 +1413,8 @@ public final class HotkeyService {
         DispatchQueue.main.async { [weak self] in
           MainActor.assumeIsolated { self?.reportListenerObservation(observation) }
         }
-      })
+      },
+      stickyKeysTap: stickyKeysModifierTap)
     let sink: @Sendable (KeyEventValue) -> KeyboardEventDisposition = { event in
       let disposition = ingress.receive(event)
       if event.kind == .stormStopped { stormed() }
