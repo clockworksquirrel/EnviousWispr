@@ -3049,11 +3049,195 @@ public enum PasteService {
   /// Whether any user modifier key (Command, Control, Option, Shift) is currently held, ignoring
   /// an active Sticky Keys latched/locked Option or Control record modifier revalidated against
   /// live Universal Access Sticky Keys status (#5060).
+  ///
+  /// Also ignores a stale Control or Option left over from the Toggle record chord for the
+  /// auto-paste in flight (`releaseStaleRecordShortcutModifiers`), never any other modifier.
   public static func userModifiersHeld() -> Bool {
     let provider = stickyIgnoredFlagsProviderLock.withLock { $0 }
     return evaluateUserModifiersHeld(
-      ignoredFlagsProvider: provider,
+      ignoredFlagsProvider: { provider().union(activeStaleShortcutAllowance()) },
       sampleFlags: { CGEventSource.flagsState(.combinedSessionState) })
+  }
+
+  // MARK: - Stale modifiers from the Toggle record chord (#5326)
+
+  /// One Toggle-mode record chord press (a Carbon hotkey such as Control+Space), stamped on
+  /// `ProcessInfo.systemUptime`. Only its Control and Option are kept.
+  package struct RecordShortcutPress: Equatable, Sendable {
+    package var modifiers: CGEventFlags
+    package var uptime: TimeInterval
+
+    package init(modifiers: CGEventFlags, uptime: TimeInterval) {
+      self.modifiers = modifiers
+      self.uptime = uptime
+    }
+  }
+
+  /// The modifiers of the record chord that one auto-paste may treat as stale, and when that
+  /// paste latched them.
+  package struct StaleShortcutAllowance: Equatable, Sendable {
+    package var flags: CGEventFlags
+    package var uptime: TimeInterval
+
+    package init(flags: CGEventFlags, uptime: TimeInterval) {
+      self.flags = flags
+      self.uptime = uptime
+    }
+  }
+
+  /// Only the families the Sticky Keys allowance already narrows to (#5060). A held Command or
+  /// Shift always blocks the paste, whatever the shortcut is.
+  static let staleShortcutModifierMask: CGEventFlags = [.maskControl, .maskAlternate]
+  /// How long a latched allowance stays valid; a paste posts well inside it.
+  static let staleShortcutAllowanceLifetime: TimeInterval = 2
+  /// How long auto-paste gives its own release events to clear the session state.
+  static let staleShortcutReleaseCap: Duration = .milliseconds(200)
+
+  private static let recordShortcutPressLock =
+    OSAllocatedUnfairLock<RecordShortcutPress?>(initialState: nil)
+  private static let staleShortcutAllowanceLock =
+    OSAllocatedUnfairLock<StaleShortcutAllowance?>(initialState: nil)
+
+  /// CGEvent flag bits for the modifiers of a shortcut binding.
+  package static func cgEventFlags(from modifiers: NSEvent.ModifierFlags) -> CGEventFlags {
+    var flags: CGEventFlags = []
+    if modifiers.contains(.command) { flags.insert(.maskCommand) }
+    if modifiers.contains(.control) { flags.insert(.maskControl) }
+    if modifiers.contains(.option) { flags.insert(.maskAlternate) }
+    if modifiers.contains(.shift) { flags.insert(.maskShift) }
+    return flags
+  }
+
+  /// Called by `HotkeyService` on each Toggle-mode press of a record chord. A chord with no
+  /// Control or Option forgets any earlier press. Clears an allowance a paste may still hold.
+  package static func noteRecordShortcutPress(
+    modifiers: CGEventFlags, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) {
+    let kept = recordShortcutPress(modifiers: modifiers, uptime: uptime)
+    recordShortcutPressLock.withLock { $0 = kept }
+    staleShortcutAllowanceLock.withLock { $0 = nil }
+  }
+
+  /// Pure: the press worth remembering for `modifiers`, nil when the chord has no Control or
+  /// Option (a Command or Shift chord never earns an allowance).
+  package static func recordShortcutPress(modifiers: CGEventFlags, uptime: TimeInterval)
+    -> RecordShortcutPress?
+  {
+    let kept = modifiers.intersection(staleShortcutModifierMask)
+    return kept.isEmpty ? nil : RecordShortcutPress(modifiers: kept, uptime: uptime)
+  }
+
+  /// Take the remembered press, leaving none.
+  package static func consumeRecordShortcutPress() -> RecordShortcutPress? {
+    recordShortcutPressLock.withLock { slot -> RecordShortcutPress? in
+      defer { slot = nil }
+      return slot
+    }
+  }
+
+  package static func latchStaleShortcutAllowance(_ allowance: StaleShortcutAllowance) {
+    staleShortcutAllowanceLock.withLock { $0 = allowance }
+  }
+
+  /// Pure: the record chord's modifiers that still read as held only because nothing has
+  /// released them since the press.
+  ///
+  /// A helper that sends the chord as key events carrying the modifier flag, with no
+  /// flagsChanged release after it, leaves the modifier set in the session state for seconds or
+  /// more (#5326), and macOS cannot tell that from a real hold. The test used here is that no
+  /// flagsChanged event of any kind has happened since the press: a real release, a new modifier
+  /// press, or any other modifier change is newer than the press, so the state is live again and
+  /// the guard decides as before. Only modifiers of the chord itself (and only Control/Option)
+  /// are ever returned.
+  package static func staleShortcutModifiers(
+    held: CGEventFlags,
+    press: RecordShortcutPress?,
+    now: TimeInterval,
+    secondsSinceLastFlagsChanged: TimeInterval
+  ) -> CGEventFlags {
+    guard let press else { return [] }
+    let sincePress = now - press.uptime
+    guard sincePress >= 0, secondsSinceLastFlagsChanged >= sincePress else { return [] }
+    return held.intersection(press.modifiers).intersection(staleShortcutModifierMask)
+  }
+
+  /// Pure: the allowance's flags while it is still within its lifetime, else none.
+  static func allowanceFlags(_ allowance: StaleShortcutAllowance?, now: TimeInterval)
+    -> CGEventFlags
+  {
+    guard let allowance else { return [] }
+    let age = now - allowance.uptime
+    guard age >= 0, age <= staleShortcutAllowanceLifetime else { return [] }
+    return allowance.flags
+  }
+
+  /// The stale chord modifiers the auto-paste in flight may ignore, if any.
+  package static func activeStaleShortcutAllowance(
+    now: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) -> CGEventFlags {
+    staleShortcutAllowanceLock.withLock { allowanceFlags($0, now: now) }
+  }
+
+  package static func clearStaleShortcutAllowance() {
+    staleShortcutAllowanceLock.withLock { $0 = nil }
+  }
+
+  /// Left virtual key and device-dependent bits (left and right) for one modifier family.
+  private static let releasableFamilies: [(flag: CGEventFlags, key: CGKeyCode, device: UInt64)] = [
+    (.maskControl, CGKeyCode(kVK_Control), 0x0000_0001 | 0x0000_2000),
+    (.maskAlternate, CGKeyCode(kVK_Option), 0x0000_0020 | 0x0000_0040),
+  ]
+
+  /// Builds one flagsChanged release per stale family, each carrying the flags that remain after
+  /// it, so every other modifier keeps the state it has. Marked as ours. Pure apart from event
+  /// creation, so tests can read the events without posting them.
+  package static func staleModifierReleaseEvents(
+    releasing stale: CGEventFlags, held: CGEventFlags, source: CGEventSource?
+  ) -> [CGEvent] {
+    var remaining = held.rawValue
+    var events: [CGEvent] = []
+    for family in releasableFamilies where stale.contains(family.flag) {
+      guard let event = CGEvent(keyboardEventSource: source, virtualKey: family.key, keyDown: false)
+      else { continue }
+      remaining &= ~family.flag.rawValue
+      remaining &= ~family.device
+      event.type = .flagsChanged
+      event.flags = CGEventFlags(rawValue: remaining)
+      event.setIntegerValueField(.eventSourceUserData, value: SyntheticKeyboardEventMarker.userData)
+      events.append(event)
+    }
+    return events
+  }
+
+  /// Once per auto-paste, before any pre-post gate: if the Toggle record chord's Control or
+  /// Option still reads as held only because nothing released it, latch an allowance so the
+  /// held-modifier checks ignore exactly those modifiers for this paste, and post their release
+  /// so the session state is clean before Cmd+V. Returns the stale flags (empty when nothing was
+  /// stale, which leaves the guard exactly as before). The press is consumed either way.
+  @MainActor
+  package static func releaseStaleRecordShortcutModifiers(
+    consumePress: () -> RecordShortcutPress? = consumeRecordShortcutPress,
+    latch: (StaleShortcutAllowance) -> Void = latchStaleShortcutAllowance,
+    sampleFlags: () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) },
+    secondsSinceLastFlagsChanged: () -> TimeInterval = {
+      CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
+    },
+    now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    post: ([CGEvent]) -> Void = { events in
+      for event in events { event.post(tap: .cghidEventTap) }
+    }
+  ) -> CGEventFlags {
+    let press = consumePress()
+    let held = sampleFlags()
+    let stale = staleShortcutModifiers(
+      held: held, press: press, now: now(),
+      secondsSinceLastFlagsChanged: secondsSinceLastFlagsChanged())
+    guard !stale.isEmpty else { return [] }
+    latch(StaleShortcutAllowance(flags: stale, uptime: now()))
+    post(
+      staleModifierReleaseEvents(
+        releasing: stale, held: held, source: CGEventSource(stateID: .privateState)))
+    return stale
   }
 
   /// How long auto-paste waits for user modifiers to clear before the keystroke is refused, and
@@ -3235,6 +3419,20 @@ public enum PasteService {
         accessibilityTrusted: accessibilityTrusted,
         changeCount: changeCountAfterWrite
       )
+    }
+
+    // #5326: a Toggle record chord sent by a helper with no modifier release (for one,
+    // Control+Space) leaves that modifier reading as held for seconds, and the guard then refused
+    // every take. Release it and let this paste ignore exactly it; any other held modifier still
+    // blocks. Before the pre-post gate, which checks held modifiers too.
+    let staleShortcut = releaseStaleRecordShortcutModifiers()
+    defer { if !staleShortcut.isEmpty { clearStaleShortcutAllowance() } }
+    if !staleShortcut.isEmpty {
+      let clock = ContinuousClock()
+      _ = await DeadlinePoll.wait(
+        within: staleShortcutReleaseCap, every: modifierReleasePollInterval,
+        now: { clock.now }, sleep: { try? await Task.sleep(for: $0) },
+        { CGEventSource.flagsState(.combinedSessionState).intersection(staleShortcut).isEmpty })
     }
 
     if let beforeKeystroke {
