@@ -221,6 +221,10 @@ internal struct PasteDeliveryResult {
   /// not write. Never read from the board after the fact.
   var fallbackClipboardChangeCount: Int? = nil
   var verifiedPracticeEditor: String? = nil
+  /// Why the Cmd+V tier did not post (`paste.tier_failures.cgevent`, such as `pre_post_aborted`
+  /// when user modifiers were still held), so the local diagnostics diary can say why a take was
+  /// only copied. Nil when that tier posted or never ran.
+  var cgEventFailure: String? = nil
 
   var pasteTierLabel: String {
     if case .clipboardOnlyAccessibilityDenied = outcome {
@@ -2209,6 +2213,7 @@ internal final class PasteCascadeExecutor {
     var result = PasteDeliveryResult(
       tier: tier, durationMs: durationMs, outcome: outcome, submittedPayload: submittedKind,
       axDeclineReason: axDeclineReason?.rawValue, axSettability: axSettability?.telemetryValue)
+    result.cgEventFailure = tierFailures["cgevent"]
     if let before = copiesBeforeImage, let element = request.targetElement,
       !copiesSubmittedLengths.isEmpty
     {

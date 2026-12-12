@@ -3061,6 +3061,23 @@ public enum PasteService {
       sampleFlags: { CGEventSource.flagsState(.hidSystemState) })
   }
 
+  /// How long auto-paste waits for user modifiers to clear before the keystroke is refused, and
+  /// how often it looks. Long enough for a slow hotkey release or a helper's synthetic chord to
+  /// clear, short enough that a key the user is really holding still wins.
+  static let modifierReleaseCap: Duration = .milliseconds(500)
+  static let modifierReleasePollInterval: Duration = .milliseconds(25)
+
+  /// Wait up to `modifierReleaseCap` for `modifiersHeld` to read false, on the continuous clock.
+  @MainActor
+  static func awaitUserModifierRelease(
+    _ modifiersHeld: @MainActor () -> Bool
+  ) async -> DeadlinePoll.Result {
+    let clock = ContinuousClock()
+    return await DeadlinePoll.wait(
+      within: modifierReleaseCap, every: modifierReleasePollInterval,
+      now: { clock.now }, sleep: { try? await Task.sleep(for: $0) }, { !modifiersHeld() })
+  }
+
   public enum PasteDispatchResult: Sendable {
     case dispatched(changeCount: Int)
     case cgEventCreationFailed(accessibilityTrusted: Bool, changeCount: Int)
@@ -3178,6 +3195,7 @@ public enum PasteService {
     to pasteboard: NSPasteboard = .general,
     kind: WriteKind,
     beforeKeystroke: (@MainActor (_ writtenChangeCount: Int) async -> Bool)? = nil,
+    modifiersHeld: @MainActor () -> Bool = { userModifiersHeld() },
     postKeystroke: @MainActor () -> PasteKeystrokeResult
   ) async -> PasteDispatchResult {
     let pasteStart = CFAbsoluteTimeGetCurrent()
@@ -3232,6 +3250,14 @@ public enum PasteService {
           changeCount: changeCountAfterWrite, clipboardStillOurs: stillOurs)
       }
     }
+
+    // A user modifier can still read as held for a moment after the shortcut that stopped the
+    // recording: a slow release of the hotkey, or an assistive helper whose synthetic chord leaves
+    // the flag set for up to a second. Refusing at once ends the take clipboard-only, so wait a
+    // bounded time for the modifiers to clear first. Before the receipt below, so a newer clipboard
+    // write during the wait still aborts. Expired or cancelled: the poster's own check decides,
+    // exactly as before this wait existed.
+    _ = await awaitUserModifierRelease(modifiersHeld)
 
     // Unconditional clipboard ownership receipt immediately before posting, across every route
     // (native, third-party remote, and Apple Screen Sharing) (#1070).

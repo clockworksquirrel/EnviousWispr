@@ -442,6 +442,7 @@ public final class TelemetryService {
       pasteResult: m?.pasteTier,
       deliveryOutcome: m?.deliveryOutcome,
       focusOwnerState: m?.focusOwnerState,
+      pasteCGEventFailure: m?.pasteCGEventFailure,
       e2eSeconds: m?.e2eSeconds ?? t.processingTime,
       asrSeconds: m?.asrLatencySeconds,
       llmSeconds: m?.llmLatencySeconds,
@@ -2338,6 +2339,8 @@ public final class TelemetryService {
     deliveryOutcome: String? = nil,
     /// #3423: the record-start focus-owner state, one of five closed values; nil omits the key.
     focusOwnerState: String? = nil,
+    /// Why the Cmd+V tier did not post (`paste.tier_failures.cgevent`); nil omits the key.
+    pasteCGEventFailure: String? = nil,
     e2eSeconds: Double, asrSeconds: Double?, llmSeconds: Double?,
     itnRan: Bool? = nil, itnChanged: Bool? = nil, itnFloorDelivered: Bool? = nil,
     itnSkipReason: String? = nil, itnLatencyMs: Double? = nil,
@@ -2428,6 +2431,7 @@ public final class TelemetryService {
     if let a = targetApp { props["target_app"] = a }
     if let state = focusOwnerState { props["focus_owner_state"] = state }
     if let pr = pasteResult { props["paste_result"] = pr }
+    if let failure = pasteCGEventFailure { props["paste_cgevent_failure"] = failure }
     if let deliveryOutcome { props["delivery_outcome"] = deliveryOutcome }
     if let asr = asrSeconds { props["asr_seconds"] = asr }
     if let llm = llmSeconds { props["llm_seconds"] = llm }

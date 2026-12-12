@@ -229,6 +229,9 @@ public struct ExecutionMetrics: Codable, Sendable {
   /// #1070: why a paste fell back to clipboard-only (`ClipboardFallbackReason.rawValue`), nil for
   /// standard fallback or delivered pastes (additive optional Codable, back-compatible).
   public var clipboardFallbackReason: String?
+  /// Why the Cmd+V tier did not post (`paste.tier_failures.cgevent`), nil when it posted or never
+  /// ran. Closed-set reason tokens only, never text (additive optional Codable).
+  public var pasteCGEventFailure: String?
 
   public init(
     asrLatencySeconds: Double? = nil,
@@ -305,7 +308,8 @@ public struct ExecutionMetrics: Codable, Sendable {
     polishLocalDecode: LocalDecodeStats? = nil,
     polishValidatorGuard: String? = nil,
     symbolTokens: Int? = nil,
-    clipboardFallbackReason: String? = nil
+    clipboardFallbackReason: String? = nil,
+    pasteCGEventFailure: String? = nil
   ) {
     self.asrLatencySeconds = asrLatencySeconds
     self.llmLatencySeconds = llmLatencySeconds
@@ -382,6 +386,7 @@ public struct ExecutionMetrics: Codable, Sendable {
     self.polishValidatorGuard = polishValidatorGuard
     self.symbolTokens = symbolTokens
     self.clipboardFallbackReason = clipboardFallbackReason
+    self.pasteCGEventFailure = pasteCGEventFailure
   }
 }
 
