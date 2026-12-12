@@ -2035,6 +2035,9 @@ struct KernelFinalizationWiring {
     transcript.metrics?.casingOracleInflightMs = outcome.casingOracleInflightMs
     transcript.metrics?.casingOracleClosuresCompleted = outcome.casingOracleClosuresCompleted
     transcript.metrics?.casingOracleClosureMaxMs = outcome.casingOracleClosureMaxMs
+    if let failure = outcome.pasteResult?.cgEventFailure {
+      transcript.metrics?.pasteCGEventFailure = failure
+    }
     if let reason = outcome.pasteResult?.clipboardFallbackReason, reason != .standard {
       transcript.metrics?.clipboardFallbackReason = reason.rawValue
     }
