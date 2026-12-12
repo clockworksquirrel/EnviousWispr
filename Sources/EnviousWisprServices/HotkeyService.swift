@@ -2386,6 +2386,10 @@ public final class HotkeyService {
     case HotkeyID.toggle.rawValue:
       if recordingMode == .toggle {
         guard !isRelease else { return }
+        // #5326: remember the chord's modifiers, so auto-paste can tell a stale Control left by
+        // a helper's synthetic chord from a modifier the user pressed since.
+        PasteService.noteRecordShortcutPress(
+          modifiers: PasteService.cgEventFlags(from: toggleModifiers))
         queueToggleRecording(role: .record, listenerInstallation: nil, carbonRegistration: nil)
         emitHotkeyPressed(
           .toggle, trigger: .toggle, role: .record, frozen: (toggleKeyCode, .toggle))
@@ -2402,8 +2406,9 @@ public final class HotkeyService {
       guard let role = activeOptionalRecordRole(forCarbonID: id) else { return }
       if recordingMode == .toggle {
         guard !isRelease, carbonEventIsCurrent(for: role),
-          case .keyboard(let keyCode, _) = binding(for: role)
+          case .keyboard(let keyCode, let modifiers) = binding(for: role)
         else { return }
+        PasteService.noteRecordShortcutPress(modifiers: PasteService.cgEventFlags(from: modifiers))
         queueToggleRecording(
           role: role, listenerInstallation: nil, carbonRegistration: (role, id),
           translateEligibilityRevision: engine.translateEligibilityRevision)
