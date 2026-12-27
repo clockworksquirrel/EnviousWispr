@@ -596,26 +596,86 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
       let batchDecodeFaultRole = await enterBatchDecodeFaultBoundary()
       defer { exitBatchDecodeFaultBoundary(role: batchDecodeFaultRole) }
     #endif
+    // Batch dictation only: Silero speech spans of the full capture decide the trim end and feed
+    // the VAD tail filter. nil (detector unavailable) keeps today's exact decode and RMS rule.
+    let speechSpans: [Range<Int>]?
+    do {
+      speechSpans = try await Self.batchSpeechSpans(
+        samples: audioSamples, detectSpeech: meetingSpeechSpans)
+    } catch {
+      throw Self.mapRunError(error)
+    }
+    let envelope = Self.speechEnvelope(options.speechSegments, sampleCount: audioSamples.count)
+    let trimEnd = Self.trimEndSample(
+      envelope: envelope, speechSpans: speechSpans, sampleCount: audioSamples.count)
     do {
       return try await Self.decodeWhole(
         driver: driver, handle: handle, samples: audioSamples, options: options, lane: .heart,
-        onProgress: progressObserver, onInferenceEntered: inferenceObserver, route: "batch")
+        onProgress: progressObserver, onInferenceEntered: inferenceObserver, route: "batch",
+        speechSpans: speechSpans, trimEndSample: trimEnd)
     } catch {
       throw Self.mapRunError(error)
     }
   }
 
+  /// Silero speech spans of the batch dictation capture, on its own timeline, or nil when the
+  /// detector cannot run. Fail open: any error other than cancellation means nil (the decode
+  /// proceeds exactly as before, untrimmed, with the RMS tail rule). Cancellation is cancellation
+  /// and is rethrown, because a cancelled caller must never pay for or receive a decode.
+  static func batchSpeechSpans(
+    samples: [Float], detectSpeech: MeetingSpeechSpans?
+  ) async throws -> [Range<Int>]? {
+    guard let detectSpeech else { return nil }
+    try Task.checkCancellation()
+    do {
+      let spans = try await detectSpeech(samples)
+      if Task.isCancelled { throw CancellationError() }
+      return spans.isEmpty ? nil : Self.clampedSpeechSpans(spans, sampleCount: samples.count)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      if Task.isCancelled { throw CancellationError() }
+      return nil
+    }
+  }
+
+  /// Speech spans clamped to the capture and dropped when empty, sorted by start. Empty means
+  /// no usable speech.
+  static func clampedSpeechSpans(_ spans: [Range<Int>], sampleCount: Int) -> [Range<Int>] {
+    let bounds = 0..<sampleCount
+    return spans.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty }
+      .sorted { $0.lowerBound < $1.lowerBound }
+  }
+
+  /// The decoder input's end on the full capture: the current envelope end, pulled back to the
+  /// last speech span end plus the 1.0 s trim allowance when speech spans are known. The start is
+  /// never moved. Clamped so the range is never empty; unchanged when there are no spans.
+  static func trimEndSample(
+    envelope: Range<Int>, speechSpans: [Range<Int>]?, sampleCount: Int
+  ) -> Int {
+    guard let lastEnd = speechSpans?.map(\.upperBound).max() else { return envelope.upperBound }
+    let candidate = lastEnd + WhisperSilentTailFilter.trimAfterSpeechSamples
+    let clamped = max(envelope.lowerBound, min(envelope.upperBound, candidate))
+    return min(clamped, sampleCount)
+  }
+
   /// One whole recording decoded on `handle`: dictation's batch decode, and the copy an imported
   /// file runs on (`MeetingWhisperEngine.transcribeWholeFile`), so both write the same words.
+  /// `speechSpans`: Silero speech spans of the full capture when the batch dictation decode ran
+  /// the detector; nil (the default, and every other caller) leaves the decode untrimmed and the
+  /// RMS tail rule in place. `trimEndSample`: the real end of the decoder input on the full
+  /// capture; nil is the envelope end. The 500 ms zero padding follows it.
   /// Throws the driver's own error after the native run has ended; each caller maps it.
   static func decodeWhole(
     driver: Driver, handle: Driver.Handle, samples audioSamples: [Float],
     options: TranscriptionOptions, lane: TranscribeCppExecutor.Lane,
     onProgress: (@Sendable (Double) -> Void)?, onInferenceEntered: ASRInferenceEntryObserver?,
-    route: String
+    route: String, speechSpans: [Range<Int>]? = nil, trimEndSample: Int? = nil
   ) async throws -> ASRResult {
     let envelope = Self.speechEnvelope(options.speechSegments, sampleCount: audioSamples.count)
-    var input = Array(audioSamples[envelope])
+    let realEnd = max(
+      envelope.lowerBound, min(envelope.upperBound, trimEndSample ?? envelope.upperBound))
+    var input = Array(audioSamples[envelope.lowerBound..<realEnd])
     input.append(contentsOf: [Float](repeating: 0, count: Self.silencePaddingSamples))
     let progress = onProgress.map(SeekProgressForwarder.init)
     // Native work can outlive a cancelled caller; its later seeks report nothing.
@@ -641,15 +701,17 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
     }
     // #3801: remove trailing segments classified as lacking sufficient acoustic support.
     // Statistics and the voice test read the FULL capture; the envelope can be nearly all speech.
+    // The VAD tail rule reads the Silero speech spans on that same timeline (nil: the RMS rule).
+    // `realEnd` is the real audio behind the decoder input, excluding the synthetic padding.
     let tail = WhisperSilentTailFilter.filter(
       run, statsSamples: audioSamples, segmentOffsetSamples: envelope.lowerBound,
-      realEndSample: envelope.upperBound)
+      realEndSample: realEnd, speechSpans: speechSpans)
     await Self.logSilentTail(tail.dropped, route: route)
     let elapsed = ContinuousClock.now - start
     var filtered = tail.result
     filtered.silentTailDropped = tail.dropped
     return Self.mapResult(
-      filtered, languageHint: options.language, envelope: envelope,
+      filtered, languageHint: options.language, envelope: envelope.lowerBound..<realEnd,
       originalSampleCount: audioSamples.count,
       processingTime: Double(elapsed / .milliseconds(1)) / 1000,
       enableTimestamps: options.enableTimestamps)

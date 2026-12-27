@@ -39,11 +39,12 @@ struct WhisperSilentTailFilterTests {
   }
 
   static func filter(
-    _ run: TranscribeCppRunResult, _ samples: [Float], offset: Int = 0, realEnd: Int? = nil
+    _ run: TranscribeCppRunResult, _ samples: [Float], offset: Int = 0, realEnd: Int? = nil,
+    speechSpans: [Range<Int>]? = nil
   ) -> (result: TranscribeCppRunResult, dropped: Int) {
     WhisperSilentTailFilter.filter(
       run, statsSamples: samples, segmentOffsetSamples: offset,
-      realEndSample: realEnd ?? samples.count)
+      realEndSample: realEnd ?? samples.count, speechSpans: speechSpans)
   }
 
   /// 1 s room tone, 1.5 s speech, 1.5 s room tone.
@@ -278,5 +279,170 @@ struct WhisperSilentTailFilterTests {
     #expect(dropped == 1)
     #expect(result.text == "Let's ship on Friday.")
     #expect(result.segments == [Self.spoken])
+  }
+
+  // MARK: - VAD tail filter v2 (Silero speech spans)
+
+  /// 4 s capture: 1 s room tone, 1.5 s speech (1000-2500 ms), 1.5 s room tone. The speech span
+  /// the fake detector reports covers the speech only, on the full-capture timeline.
+  static let vadSpans: [Range<Int>] = [16_000..<40_000]
+
+  @Test("v2 rule a: a segment starting at or after the real end minus 40 ms is dropped on loud audio")
+  func v2RuleAStartsInPadding() {
+    // The audio under the invented segment is LOUD (voice level) and the last 250 ms is voiced,
+    // with speech spans reaching the real end, so rule b passes and only the start decides.
+    // The RMS rule would keep it; rule a has no voicing requirement.
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.voice)])
+    let spans: [Range<Int>] = [16_000..<40_000, 40_000..<64_000]
+    let input = Self.run([Self.spoken, Self.segment(3959, 5000, "Thank you.")])
+    let kept = Self.filter(input, samples, speechSpans: spans)
+    #expect(kept.dropped == 0, "3959 ms is just before the real end minus 40 ms")
+    let dropped = Self.filter(
+      Self.run([Self.spoken, Self.segment(3960, 5000, "Thank you.")]), samples,
+      speechSpans: spans)
+    #expect(dropped.dropped == 1)
+    #expect(dropped.result.text == "Let's ship on Friday.")
+    #expect(dropped.result.segments == [Self.spoken])
+    // A segment starting in the padding and ending inside the real audio is still dropped.
+    let late = Self.filter(
+      Self.run([Self.spoken, Self.segment(3960, 3990, "Thank you.")]), samples,
+      speechSpans: spans)
+    #expect(late.dropped == 1)
+    #expect(late.result.text == "Let's ship on Friday.")
+  }
+
+  @Test("v2 rule b: under 120 ms of speech in the widened span drops, 120 ms keeps")
+  func v2RuleBWidenedOverlap() {
+    // Real audio ends at 5000 ms; speech is 1000-2500 ms. The final segment starts at 2690 ms:
+    // its span widened 250 ms reaches back to 2440 ms, so 60 ms of speech, under 120 ms.
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (2500, Self.tone)])
+    let below = Self.run([Self.spoken, Self.segment(2690, 3500, "Thank you.")])
+    let dropped = Self.filter(below, samples, speechSpans: Self.vadSpans)
+    #expect(dropped.dropped == 1)
+    #expect(dropped.result.text == "Let's ship on Friday.")
+    #expect(dropped.result.segments == [Self.spoken])
+    // At 2630 ms the widened span reaches 2380 ms: exactly 120 ms of speech, kept.
+    let atThreshold = Self.run([Self.spoken, Self.segment(2630, 3500, "Thank you.")])
+    let kept = Self.filter(atThreshold, samples, speechSpans: Self.vadSpans)
+    #expect(kept.dropped == 0)
+    #expect(kept.result == atThreshold)
+    // A segment inside the real audio with no speech span near it is dropped even when voiced
+    // audio sits under it (the RMS rule alone would keep a voiced segment at the end).
+    let voicedTail = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.voice)])
+    let insideRealAudio = Self.run([Self.spoken, Self.segment(2900, 3900, "Thank you.")])
+    #expect(Self.filter(insideRealAudio, voicedTail, speechSpans: Self.vadSpans).dropped == 1)
+  }
+
+  @Test("v2 rule c: a segment ending over 1 s past the real end with under 30% coverage drops")
+  func v2RuleCWholeWindowGhost() {
+    // Real audio ends at 30 s; a segment 25.00 -> 41.50 s starts before the real end (so rule a
+    // does not apply) and ends 11.5 s past it. Its in-range span is 5.0 s; the speech at
+    // 25.2-25.8 s covers 0.6 s, 12%, under 30%: dropped, while rule b passes (600 ms overlap).
+    let ghostAudio = Self.audio([(1000, Self.tone), (1500, Self.voice), (27_500, Self.tone)])
+    let ghostSpans: [Range<Int>] = [16_000..<40_000, 403_200..<412_800]
+    let ghost = Self.run([Self.spoken, Self.segment(25_000, 41_500, "Thank you.")])
+    let dropped = Self.filter(ghost, ghostAudio, speechSpans: ghostSpans)
+    #expect(dropped.dropped == 1)
+    #expect(dropped.result.text == "Let's ship on Friday.")
+    #expect(dropped.result.segments == [Self.spoken])
+    // Real end 30 s and a 30.00 -> 59.98 s whole-window ghost: rule a catches its start.
+    let zeroSpans: [Range<Int>] = [16_000..<40_000]
+    let zero = Self.run([Self.spoken, Self.segment(30_000, 59_980, "Thank you.")])
+    #expect(Self.filter(zero, ghostAudio, speechSpans: zeroSpans).dropped == 1)
+
+    // Real end 40 s: a segment 30.00 -> 41.50 s ends 1.5 s past the real end. Its in-range span
+    // is 10.0 s; speech 30.2-30.8 s covers 0.6 s, 6%, under 30%: dropped even with 600 ms of
+    // speech inside the widened span (rule b holds, rule c fires).
+    let late = Self.audio([(1000, Self.tone), (1500, Self.voice), (27_500, Self.tone), (10_000, Self.tone)])
+    let lowSpans: [Range<Int>] = [16_000..<40_000, 483_200..<492_800]
+    let low = Self.run([Self.spoken, Self.segment(30_000, 41_500, "Thank you.")])
+    let lowResult = Self.filter(low, late, speechSpans: lowSpans)
+    #expect(lowResult.dropped == 1)
+    #expect(lowResult.result.text == "Let's ship on Friday.")
+
+    // Same segment, speech 30.0-33.2 s: 3.2 s of the 10.0 s in-range span, 32%, 30%+: kept.
+    let highSpans: [Range<Int>] = [16_000..<40_000, 480_000..<531_200]
+    let high = Self.run([Self.spoken, Self.segment(30_000, 41_500, "Thank you.")])
+    #expect(Self.filter(high, late, speechSpans: highSpans).dropped == 0)
+
+    // Exactly 30% coverage keeps it: 30.0-33.0 s of the 30.0-40.0 s in-range span.
+    let exactSpans: [Range<Int>] = [16_000..<40_000, 480_000..<528_000]
+    #expect(Self.filter(high, late, speechSpans: exactSpans).dropped == 0)
+
+    // Ending exactly 1.0 s past the real end is not over the threshold: kept.
+    let boundary = Self.run([Self.spoken, Self.segment(30_000, 41_000, "Thank you.")])
+    #expect(Self.filter(boundary, late, speechSpans: lowSpans).dropped == 0)
+  }
+
+  @Test("v2: a spoken thank you inside the real audio covered by speech is kept")
+  func v2GenuineSpokenThankYouKept() {
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.tone)])
+    // Segment 2600-3400 ms sits after the earlier sentence with 1.8 s cover from the span
+    // 1000-3400 ms; the segment ends before the real end (4000 ms).
+    let input = Self.run([Self.spoken, Self.segment(2600, 3400, "Thank you.")])
+    let spans: [Range<Int>] = [16_000..<54_400]
+    let kept = Self.filter(input, samples, speechSpans: spans)
+    #expect(kept.dropped == 0)
+    #expect(kept.result == input)
+    #expect(kept.result.text == "Let's ship on Friday. Thank you.")
+  }
+
+  @Test("v2 never empties: a single segment or all matching segments keep one")
+  func v2NeverEmpties() {
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.tone)])
+    let spans: [Range<Int>] = [16_000..<40_000]
+    // One segment that rule a would drop: kept because nothing may be emptied.
+    let single = Self.run([Self.segment(3961, 5000, "Thank you.")])
+    let keptSingle = Self.filter(single, samples, speechSpans: spans)
+    #expect(keptSingle.dropped == 0)
+    #expect(keptSingle.result == single)
+    // Two inventions after real speech: both go, because the guard stops before the last
+    // remaining segment (real speech), so the result is never emptied.
+    let two = Self.run([
+      Self.spoken, Self.segment(3961, 4500, "Thank you."), Self.segment(4501, 4800, "Thank you."),
+    ])
+    let result = Self.filter(two, samples, speechSpans: spans)
+    #expect(result.dropped == 2)
+    #expect(result.result.segments == [Self.spoken])
+    #expect(result.result.text == "Let's ship on Friday.")
+    // Two inventions and nothing else: the last remaining one stays with its text.
+    let only = Self.run([
+      Self.segment(3961, 4500, "Thank you."), Self.segment(4501, 4800, "Thank you."),
+    ])
+    let onlyResult = Self.filter(only, samples, speechSpans: spans)
+    #expect(onlyResult.dropped == 1)
+    #expect(onlyResult.result.segments == [Self.segment(3961, 4500, "Thank you.")])
+    #expect(onlyResult.result.text == "Thank you.")
+  }
+
+  @Test("v2 exact suffix mismatch keeps the segment, and invalid times stop removal")
+  func v2SuffixMismatchAndInvalidTimes() {
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.tone)])
+    let spans: [Range<Int>] = [16_000..<40_000]
+    // Text says "Bye bye." but the suffix is "Thank you.": the segment stays untouched.
+    let mismatch = TranscribeCppRunResult(
+      text: "Let's ship on Friday. Bye bye.", detectedLanguage: "en",
+      segments: [Self.spoken, Self.segment(4200, 4700, "Thank you.")])
+    let mismatchResult = Self.filter(mismatch, samples, speechSpans: spans)
+    #expect(mismatchResult.dropped == 0)
+    #expect(mismatchResult.result == mismatch)
+    // Invalid times stop removal even when the segment starts in the padding.
+    let invalid = Self.run([Self.spoken, Self.segment(3000, 2900, "Thank you.")])
+    #expect(Self.filter(invalid, samples, speechSpans: spans).dropped == 0)
+  }
+
+  @Test("v2 maps segment times through the offset and clamps speech spans to the real end")
+  func v2OffsetAndRealEnd() {
+    // Decoder input starts 1000 ms in (offset 16_000). Native 1300-2800 ms is 2300-3800 ms on
+    // the capture: its widened span 2050-4050 ms overlaps 450 ms of the span 1000-2500 ms, so
+    // it stays. Native 3561-4000 ms starts 40 ms before the 4000 ms real end (kept boundary).
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.tone)])
+    let spans: [Range<Int>] = [16_000..<40_000]
+    let kept = Self.run([Self.segment(0, 1500, "Let's ship on Friday."), Self.segment(1300, 2800, "and done.")])
+    #expect(Self.filter(kept, samples, offset: 16_000, speechSpans: spans).dropped == 0)
+    let invented = Self.run([Self.segment(0, 1500, "Let's ship on Friday."), Self.segment(3561, 4900, "Thank you.")])
+    let dropped = Self.filter(invented, samples, offset: 16_000, speechSpans: spans)
+    #expect(dropped.dropped == 1)
+    #expect(dropped.result.text == "Let's ship on Friday.")
   }
 }
