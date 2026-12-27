@@ -573,13 +573,6 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
     guard let handle = await readyHandleAfterWarmupDrain(), !admissionClosed else {
       throw ASRError.notReady
     }
-    let envelope = Self.speechEnvelope(options.speechSegments, sampleCount: audioSamples.count)
-    var input = Array(audioSamples[envelope])
-    input.append(contentsOf: [Float](repeating: 0, count: Self.silencePaddingSamples))
-    let progress = progressObserver.map(SeekProgressForwarder.init)
-    // Native work can outlive a cancelled caller; its later seeks report nothing.
-    defer { progress?.invalidate() }
-    let start = ContinuousClock.now
     #if DEBUG
       // #1707 Phase 2: the real shared-engine call boundary for the overlap Live UAT oracle
       // (§3.2a-i), ported from the retired WhisperKit backend for #3735. `defer` closes the interval on
@@ -590,6 +583,25 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
       let batchDecodeFaultRole = await enterBatchDecodeFaultBoundary()
       defer { exitBatchDecodeFaultBoundary(role: batchDecodeFaultRole) }
     #endif
+    // Batch dictation only: Silero speech spans of the full capture decide the trim end and feed
+    // the VAD tail filter. nil (detector unavailable) keeps today's exact decode and RMS rule.
+    let speechSpans: [Range<Int>]?
+    do {
+      speechSpans = try await Self.batchSpeechSpans(
+        samples: audioSamples, detectSpeech: meetingSpeechSpans)
+    } catch {
+      throw Self.mapRunError(error)
+    }
+    let envelope = Self.speechEnvelope(options.speechSegments, sampleCount: audioSamples.count)
+    let trimEnd = Self.trimEndSample(
+      envelope: envelope, speechSpans: speechSpans, sampleCount: audioSamples.count)
+    let realEnd = max(envelope.lowerBound, min(envelope.upperBound, trimEnd))
+    var input = Array(audioSamples[envelope.lowerBound..<realEnd])
+    input.append(contentsOf: [Float](repeating: 0, count: Self.silencePaddingSamples))
+    let progress = progressObserver.map(SeekProgressForwarder.init)
+    // Native work can outlive a cancelled caller; its later seeks report nothing.
+    defer { progress?.invalidate() }
+    let start = ContinuousClock.now
     // #3546 §3.7 T1: the last cancellation check before the native boundary; the entry
     // observer fires inside the executor immediately before `transcribe_run`.
     try Task.checkCancellation()
@@ -611,18 +623,61 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
     }
     // #3801: remove trailing segments classified as lacking sufficient acoustic support.
     // Statistics and the voice test read the FULL capture; the envelope can be nearly all speech.
+    // The VAD tail rule reads the Silero speech spans on that same timeline (nil: the RMS rule).
+    // `realEnd` is the real audio behind the decoder input, excluding the synthetic padding.
     let tail = WhisperSilentTailFilter.filter(
       run, statsSamples: audioSamples, segmentOffsetSamples: envelope.lowerBound,
-      realEndSample: envelope.upperBound)
+      realEndSample: realEnd, speechSpans: speechSpans)
     await Self.logSilentTail(tail.dropped, route: "batch")
     let elapsed = ContinuousClock.now - start
     var filtered = tail.result
     filtered.silentTailDropped = tail.dropped
     return Self.mapResult(
-      filtered, languageHint: options.language, envelope: envelope,
+      filtered, languageHint: options.language, envelope: envelope.lowerBound..<realEnd,
       originalSampleCount: audioSamples.count,
       processingTime: Double(elapsed / .milliseconds(1)) / 1000,
       enableTimestamps: options.enableTimestamps)
+  }
+
+  /// Silero speech spans of the batch dictation capture, on its own timeline, or nil when the
+  /// detector cannot run. Fail open: any error other than cancellation means nil (the decode
+  /// proceeds exactly as before, untrimmed, with the RMS tail rule). Cancellation is cancellation
+  /// and is rethrown, because a cancelled caller must never pay for or receive a decode.
+  static func batchSpeechSpans(
+    samples: [Float], detectSpeech: MeetingSpeechSpans?
+  ) async throws -> [Range<Int>]? {
+    guard let detectSpeech else { return nil }
+    try Task.checkCancellation()
+    do {
+      let spans = try await detectSpeech(samples)
+      if Task.isCancelled { throw CancellationError() }
+      return spans.isEmpty ? nil : Self.clampedSpeechSpans(spans, sampleCount: samples.count)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      if Task.isCancelled { throw CancellationError() }
+      return nil
+    }
+  }
+
+  /// Speech spans clamped to the capture and dropped when empty, sorted by start. Empty means
+  /// no usable speech.
+  static func clampedSpeechSpans(_ spans: [Range<Int>], sampleCount: Int) -> [Range<Int>] {
+    let bounds = 0..<sampleCount
+    return spans.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty }
+      .sorted { $0.lowerBound < $1.lowerBound }
+  }
+
+  /// The decoder input's end on the full capture: the current envelope end, pulled back to the
+  /// last speech span end plus the 1.0 s trim allowance when speech spans are known. The start is
+  /// never moved. Clamped so the range is never empty; unchanged when there are no spans.
+  static func trimEndSample(
+    envelope: Range<Int>, speechSpans: [Range<Int>]?, sampleCount: Int
+  ) -> Int {
+    guard let lastEnd = speechSpans?.map(\.upperBound).max() else { return envelope.upperBound }
+    let candidate = lastEnd + WhisperSilentTailFilter.trimAfterSpeechSamples
+    let clamped = max(envelope.lowerBound, min(envelope.upperBound, candidate))
+    return min(clamped, sampleCount)
   }
 
   /// #3973 C3: one EnviousMeet final-transcript decode on dictation's loaded model, at PREVIEW
