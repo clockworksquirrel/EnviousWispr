@@ -23,6 +23,13 @@ import os
 /// must be the approved turbo Q8_0 by digest, a 30 s zeros control must be confirmed silence
 /// with no native call, and `TEST_RUNNER_EW_TAIL_REFERENCES` (jsonl of `{"id", "reference"}`)
 /// feeds the ordered-diff report written to `TEST_RUNNER_EW_TAIL_DIFFS`.
+///
+/// Ghost-tail replay arms: `dictation` drives the production batch dictation path
+/// (`TranscribeCppWhisperBackend.transcribe` with the injected bundled Silero detector: trim to
+/// the last speech span plus 1.0 s, VAD tail filter v2); `dictation_before` is the same path with
+/// a detector that always throws, so the backend fails open to the untrimmed decode and the RMS
+/// tail rule. Each builds its own shared backend once per run; neither requires the meeting
+/// arm's digest nor builds the meeting engine.
 private enum TailReplayConfig {
   static let env = ProcessInfo.processInfo.environment
   static var manifestPath: String? { env["EW_TAIL_MANIFEST"] }
@@ -55,6 +62,14 @@ private enum TailReplayConfig {
     isConfigured && (rescorePath.map { FileManager.default.fileExists(atPath: $0) } ?? false)
   }
   static var diffsPath: String { env["EW_TAIL_DIFFS"] ?? outPath + ".diffs.json" }
+  /// Ghost-tail span audit: optional JSONL of the app detector's spans per clip (`id`, `spans`,
+  /// `durationSamples`) written when the `dictation` arm runs, so the report can compare the
+  /// app detector's span ends with transcribe.cpp's.
+  static var spansOutPath: String? { env["EW_TAIL_SPANS_OUT"] }
+  /// Ghost-tail span audit only (no model, no decode): with `EW_TAIL_SPANS_ONLY=1` the
+  /// `spanAudit` test runs the app detector on every manifest clip and writes it to
+  /// `EW_TAIL_SPANS_OUT`.
+  static var spansOnly: Bool { env["EW_TAIL_SPANS_ONLY"] == "1" }
   /// The approved #3705 turbo Q8_0 (the real-boundary fixture's identity).
   static let turboDigest = "b2e30cc286bc9f3aba4db9099fc7403543497c05ce7100d0d83091ddfd25a183"
   static let repoRoot = URL(filePath: #filePath).deletingLastPathComponent()
@@ -118,6 +133,8 @@ private struct CountingReplayDriver: WhisperExecutorDriving {
     await live.awaitSettled(openedOn: lane)
   }
 }
+
+private struct ReplayDetectorError: Error {}
 
 private struct TailReplayItem: Decodable {
   let id: String
@@ -196,8 +213,12 @@ struct WhisperTailReplayHarnessTests {
       [TailReplayItem].self, from: Data(contentsOf: URL(filePath: TailReplayConfig.manifestPath!)))
     let arms = TailReplayConfig.arms
     let usesMeeting = arms.contains("meeting")
-    let session = try TranscribeCppSession(modelPath: TailReplayConfig.modelPath)
-    defer { session.close() }
+    let dictationArms = ["dictation", "dictation_before"].filter { arms.contains($0) }
+    let usesDictation = !dictationArms.isEmpty
+    let session: TranscribeCppSession? =
+      arms.contains(where: { $0 != "dictation" && $0 != "dictation_before" })
+      ? try TranscribeCppSession(modelPath: TailReplayConfig.modelPath) : nil
+    defer { session?.close() }
     FileManager.default.createFile(atPath: TailReplayConfig.outPath, contents: nil)
     let out = try FileHandle(forWritingTo: URL(filePath: TailReplayConfig.outPath))
     defer { try? out.close() }
@@ -238,8 +259,54 @@ struct WhisperTailReplayHarnessTests {
     }
     var texts: [String: [String: String]] = [:]  // "id|rep" -> arm -> text
     var rows = 0
+    // Production batch dictation backends, one per dictation arm, built once per run.
+    var dictationBackends: [String: TranscribeCppWhisperBackend<CountingReplayDriver>] = [:]
+    var dictationDrivers: [String: CountingReplayDriver] = [:]
+    var dictationSpanID: [String: OSAllocatedUnfairLock<String?>] = [:]
     // The loaded model is freed on every exit: a failed clip, an error or a cancellation.
     try await ReplayCleanup.run({
+    if usesDictation {
+      let bundle = try pinnedVADBundle()
+      for arm in dictationArms {
+        let replayDriver = CountingReplayDriver()
+        let backend = TranscribeCppWhisperBackend(
+          driver: replayDriver, modelVariant: "whisper-turbo",
+          admittedModelPath: { TailReplayConfig.modelPath }, modelIdentity: nil,
+          scopeDelivery: nil, authorizeUnload: nil, warmupDeadlineSeconds: 60)
+        if arm == "dictation" {
+          let spansOut = TailReplayConfig.spansOutPath
+          let currentID = OSAllocatedUnfairLock<String?>(initialState: nil)
+          if spansOut != nil {
+            FileManager.default.createFile(atPath: spansOut!, contents: nil)
+          }
+          if spansOut != nil {
+            dictationSpanID[arm] = currentID
+          }
+          await backend.setMeetingSpeechSpans { samples in
+            let spans = try await MeetingSpeechDetector.spans(in: samples, modelBundle: bundle)
+            if let spansOut, let id = currentID.withLock({ $0 }) {
+              let line = try JSONSerialization.data(withJSONObject: [
+                "id": id, "durationSamples": samples.count,
+                "spans": spans.map { [$0.lowerBound, $0.upperBound] },
+              ])
+              if let handle = FileHandle(forWritingAtPath: spansOut) {
+                handle.seekToEndOfFile()
+                handle.write(line + Data("\n".utf8))
+                try? handle.close()
+              }
+            }
+            return spans
+          }
+        } else {
+          // Fail open: batchSpeechSpans returns nil, giving the untrimmed decode and RMS rule.
+          await backend.setMeetingSpeechSpans { _ in throw ReplayDetectorError() }
+        }
+        try await backend.prepare()
+        try #require(await backend.isReady)
+        dictationBackends[arm] = backend
+        dictationDrivers[arm] = replayDriver
+      }
+    }
     for rep in 0..<TailReplayConfig.reps {
       for item in manifest {
         let samples = try readPCM16Mono(item.path)
@@ -276,9 +343,41 @@ struct WhisperTailReplayHarnessTests {
             rows += 1
             continue
           }
+          if (arm == "dictation" || arm == "dictation_before"), let backend = dictationBackends[arm],
+            let replayDriver = dictationDrivers[arm]
+          {
+            let nativeBefore = replayDriver.entries.withLock { $0 }
+            let start = ContinuousClock.now
+            // Live-app dictation shape: empty speechSegments means the whole capture is the
+            // envelope; the backend's own detector call supplies the trim and VAD spans.
+            let options = TranscriptionOptions(
+              language: item.language, enableTimestamps: true, speechSegments: [])
+            dictationSpanID[arm]?.withLock { $0 = item.id }
+            let result = try await backend.transcribe(
+              audioSamples: samples, options: options, onInferenceEntered: nil)
+            let ms = Double((ContinuousClock.now - start) / .microseconds(1)) / 1000
+            let row: [String: Any] = [
+              "id": item.id, "arm": arm, "rep": rep, "ms": ms, "inputSamples": samples.count,
+              "text": result.text,
+              "silentTailDropped": result.silentTailDropped.map { $0 as Any } ?? NSNull(),
+              "detectedLanguage": result.language.map { $0 as Any } ?? NSNull(),
+              "segments": (result.segmentTimings ?? []).map {
+                [
+                  "range": [$0.range.lowerBound, $0.range.upperBound],
+                  "startMs": $0.startMs.map { $0 as Any } ?? NSNull(),
+                  "endMs": $0.endMs.map { $0 as Any } ?? NSNull(),
+                ]
+              },
+              "nativeCalls": replayDriver.entries.withLock { $0 } - nativeBefore,
+            ]
+            texts["\(item.id)|\(rep)", default: [:]][arm] = result.text
+            out.write(try JSONSerialization.data(withJSONObject: row) + Data("\n".utf8))
+            rows += 1
+            continue
+          }
           let input = shape(samples, arm: arm)
           let start = ContinuousClock.now
-          let result = try session.run(samples: input, language: item.language)
+          let result = try session!.run(samples: input, language: item.language)
           let ms = Double((ContinuousClock.now - start) / .microseconds(1)) / 1000
           var row: [String: Any] = [
             "id": item.id, "arm": arm, "rep": rep, "ms": ms,
@@ -312,7 +411,10 @@ struct WhisperTailReplayHarnessTests {
         }
       }
     }
-    }, finally: { await engine?.unload() })
+    }, finally: {
+      await engine?.unload()
+      for backend in dictationBackends.values { await backend.unload() }
+    })
     #expect(!manifest.isEmpty)
     // Fails loudly on any silently skipped decode.
     #expect(rows == manifest.count * arms.count * TailReplayConfig.reps)
@@ -380,6 +482,32 @@ struct WhisperTailReplayHarnessTests {
     }
     let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted])
     try data.write(to: URL(filePath: TailReplayConfig.diffsPath))
+  }
+
+  @Test(
+    "writes the app detector's speech spans per manifest clip without decoding",
+    .enabled(if: TailReplayConfig.isConfigured && TailReplayConfig.spansOnly)
+  )
+  func spanAudit() async throws {
+    let manifest = try JSONDecoder().decode(
+      [TailReplayItem].self, from: Data(contentsOf: URL(filePath: TailReplayConfig.manifestPath!)))
+    let outPath = try #require(TailReplayConfig.spansOutPath, "EW_TAIL_SPANS_OUT required")
+    let bundle = try pinnedVADBundle()
+    FileManager.default.createFile(atPath: outPath, contents: nil)
+    let out = try FileHandle(forWritingTo: URL(filePath: outPath))
+    defer { try? out.close() }
+    var rows = 0
+    for item in manifest {
+      let samples = try readPCM16Mono(item.path)
+      let spans = try await MeetingSpeechDetector.spans(in: samples, modelBundle: bundle)
+      let row: [String: Any] = [
+        "id": item.id, "durationSamples": samples.count,
+        "spans": spans.map { [$0.lowerBound, $0.upperBound] },
+      ]
+      out.write(try JSONSerialization.data(withJSONObject: row) + Data("\n".utf8))
+      rows += 1
+    }
+    #expect(rows == manifest.count)
   }
 
   @Test(
