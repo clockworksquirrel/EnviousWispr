@@ -38,7 +38,7 @@ enum AppleNotesText {
       while lists.count > count { html += "</li></\(lists.removeLast())>" }
     }
 
-    func item(depth: Int, tag: String, start: Int, _ text: MeetingNote.Text) {
+    func item(depth: Int, tag: String, start: Int, _ text: MeetingNote.Text, lead: String = "") {
       // A list cannot skip a level.
       let depth = min(max(depth, 0), lists.count)
       closeLists(downTo: depth + 1)
@@ -53,7 +53,7 @@ enum AppleNotesText {
         html += start == 1 ? "<\(tag)>" : "<\(tag) start=\"\(start)\">"
         lists.append(tag)
       }
-      html += "<li>\(inline(text))"
+      html += "<li>\(lead)\(inline(text))"
     }
 
     for block in blocks {
@@ -64,8 +64,11 @@ enum AppleNotesText {
       case .paragraph(let text):
         closeLists(downTo: 0)
         html += "<div>\(inline(text))</div>"
-      case .bullet(let depth, let text), .task(let depth, _, let text):
+      case .bullet(let depth, let text):
         item(depth: depth, tag: "ul", start: 1, text)
+      case .task(let depth, let done, let text):
+        // Apple Notes has no task list, so the tick box is visible text in the item.
+        item(depth: depth, tag: "ul", start: 1, text, lead: done ? "☑ " : "☐ ")
       case .numbered(let depth, let number, let text):
         item(depth: depth, tag: "ol", start: number, text)
       }

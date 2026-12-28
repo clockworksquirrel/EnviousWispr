@@ -37,6 +37,7 @@ class Judge:
         self.die_after: int | None = None
         self.fail_once = False
         self.junk: set[str] = set()
+        self.invent: list[dict] = []
 
     def dispatch(self, model, system, user):
         self.calls += 1
@@ -56,6 +57,7 @@ class Judge:
             items.append({"id": c["id"], "verdict": "major_fail" if bad else "pass",
                           "severity": "S3" if bad else "S0",
                           "rationale": f"send {self.sent.count(c['id'])}"})
+        items.extend(self.invent)
         return json.dumps(items)
 
     def preflight(self, model):
@@ -219,6 +221,32 @@ def main() -> int:
         b.judge.junk = set()
         b.run("--no-adjudicate")
         check("an unreadable item is not stored", b.judge.sent == ["c07"], str(b.judge.sent))
+
+    with bench() as b:
+        b.run("--no-adjudicate")
+        b.cands[20]["candidate"] = "Changed."
+        b.judge.invent = [{"id": "c00", "verdict": "major_fail", "severity": "S4", "rationale": "invented"}]
+        out = b.run("--no-adjudicate")
+        r = reuse(out)
+        receipt = json.loads((out / "summary.json").read_text())
+        rec = receipt["judge_reconciliation"]["primary"]
+        rows = {json.loads(l)["id"]: json.loads(l) for l in (out / "per_case.jsonl").read_text().splitlines()}
+        check("a partial hit keeps an invented id that matches a reused one in unexpected",
+              r["primary"] == {"requested": 40, "reused": 39, "sent": 1, "returned": 1}
+              and rec["unexpected_n"] == 1, f"{r['primary']} {rec}")
+        check("the invented id leaves the reused grade and the requested scores alone",
+              rows["c00"]["verdict"] == "major_fail" and rows["c00"]["severity"] == "S3"
+              and rows["c20"]["verdict"] == "pass",
+              f"{rows['c00']['verdict']} {rows['c00']['severity']} {rows['c20']['verdict']}")
+        b.judge.invent = []
+        b.cands[20]["candidate"] = "Text 20."
+
+    with bench() as b:
+        b.judge.invent = [{"id": "invented", "verdict": "major_fail", "severity": "S4", "rationale": "invented"}]
+        out = b.run("--no-adjudicate")
+        rec = json.loads((out / "summary.json").read_text())["judge_reconciliation"]["primary"]
+        check("with no reuse an invented id is still counted as unexpected", rec["unexpected_n"] == 1, str(rec))
+        b.judge.invent = []
 
     with bench() as b:
         full = b.corpus, b.cands

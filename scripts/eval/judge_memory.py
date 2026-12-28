@@ -213,15 +213,19 @@ class Memory:
         send = [p for p in payloads if str(p["id"]) not in reused]
         raw = dict(reused)
         returned = 0
+        unexpected: list[str] = []
         if send:
             batch = real_run_judge(model, system, send, chunk_size)
             returned = len(batch.accepted)
             raw.update(batch.accepted)
-            for cid in batch.unexpected:  # only the id matters: the receipt counts it
-                raw.setdefault(cid, {})
+            unexpected = list(batch.unexpected)
         self.counts[self.pass_name] = {"requested": len(requested), "reused": len(reused),
                                        "sent": len(send), "returned": returned}
-        return bj.reconcile_judge_batch(raw, requested)
+        reconciled = bj.reconcile_judge_batch(raw, requested)
+        if unexpected:  # kept apart from raw: a partial hit can share an id with a reused grade
+            reconciled = bj.JudgeBatchResult(
+                accepted=reconciled.accepted, missing=reconciled.missing, unexpected=unexpected)
+        return reconciled
 
     def report(self, out: Path) -> None:
         empty = {"requested": 0, "reused": 0, "sent": 0, "returned": 0}

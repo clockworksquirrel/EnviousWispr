@@ -77,6 +77,12 @@ def request(args):
     return sorted(filters), values["--host"], values["--rerun-reason"], safe
 
 
+def ignored_inputs(root):
+    """Ignored files under the compiled roots, as the local key records them."""
+    return sorted(filter(None, remote_ship.git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
+                                                "--", *IGNORED_INPUT_ROOTS).split("\0")))
+
+
 def identity(root, filters, lane):
     """(working tree id, key). No key when a hidden git flag can hide an edit from the tree id."""
     tree = remote_ship.dev_snapshot_tree(root)
@@ -84,8 +90,7 @@ def identity(root, filters, lane):
     if any(entry[0].islower() or entry[0] == "S" for entry in flags):
         return tree, None
     ignored = []
-    for name in filter(None, remote_ship.git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
-                                             "--", *IGNORED_INPUT_ROOTS).split("\0")):
+    for name in ignored_inputs(root):
         info = os.lstat(Path(root) / name)
         ignored.append([name, info.st_size, info.st_mtime_ns])
     parts = [1, tree, sorted(ignored), filters, lane, load("validation-receipt").toolchain()]
@@ -182,6 +187,11 @@ def record(opts):
     if opts.remote_file:  # a backup Mac tested the shipped copy, not these files
         shipped, lane = load("test-run-log").remote_note(opts.remote_file)
         unchanged = shipped == state["content_tree"]
+        if ignored_inputs(state["worktree"]):
+            # The bundle carries the git tree only, so ignored inputs never shipped.
+            # A result proven without them must not answer for the local key that includes them.
+            print("==> run memory: remote result not saved, because ignored inputs did not ship")
+            return 0
     if not lane or not (Path(lane) / "run-result.json").exists() or (Path(lane) / "retry.json").exists():
         return 0
     result = json.loads((Path(lane) / "run-result.json").read_text())

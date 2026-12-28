@@ -55,12 +55,28 @@ struct AppleNotesTextTests {
           "<h1>Acme &lt;Q4&gt; &amp; &quot;Sam&#39;s&quot; 🎉</h1>",
           "<div>December 23, 2026</div><div>People: Dana Lee, שרה</div>",
           "<div><br></div><div><b>Action items</b></div>",
-          "<ul><li><b>Call</b> Sam &amp; &lt;Kim&gt;",
-          "<ul><li>**not bold**</li></ul>",
+          "<ul><li>☐ <b>Call</b> Sam &amp; &lt;Kim&gt;",
+          "<ul><li>☑ **not bold**</li></ul>",
           "<ol start=\"2\"><li><i>Two</i></li></ol></li>",
           "<li>مرحبا</li></ul>",
           "<div>line one<br>line two</div>",
           "<div><br></div><div>EnviousMeet 3F2A91C4</div>",
         ].joined())
+  }
+
+  @Test func tasksShowDoneAndNotDoneAndBulletsStayPlain() {
+    let date = Date(timeIntervalSince1970: 1_798_027_200)
+    func note(_ block: MeetingNote.Block) -> MeetingNote {
+      MeetingNote(title: "T", date: date, people: nil, blocks: [block])
+    }
+    let open = Self.html(note(.task(depth: 0, done: false, .plain("Call Sam"))))
+    let done = Self.html(note(.task(depth: 0, done: true, .plain("Call Sam"))))
+    let bullet = Self.html(note(.bullet(depth: 0, .plain("Plain point"))))
+
+    #expect(open.contains("<ul><li>☐ Call Sam</li></ul>"))
+    #expect(done.contains("<ul><li>☑ Call Sam</li></ul>"))
+    #expect(open != done)
+    #expect(bullet.contains("<ul><li>Plain point</li></ul>"))
+    #expect(!bullet.contains("☐") && !bullet.contains("☑"))
   }
 }

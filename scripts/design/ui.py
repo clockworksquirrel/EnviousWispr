@@ -29,6 +29,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -104,6 +105,8 @@ class Code:
                 text = (REPO / path).read_text(encoding="utf-8")
             except FileNotFoundError:
                 continue  # listed by git, deleted in the working tree
+            except OSError as error:
+                raise OwnerError(f"{path}: {error}") from error
             self.text[path] = text
             if DRAWS.search(text):
                 self._declare(path, text.split("\n"))
@@ -840,6 +843,28 @@ def self_test(e: Everything) -> list[str]:
     expect("everything that draws or arranges is a part of the look", list(kinds.views) == ["AView", "ALayout", "AShape", "AShapeStyle", "AButtonStyle", "ANSViewRepresentable"])
     piece = next(p for p in e.code.pieces if re.search("[a-z][A-Z]", p["name"]) and p["name"] not in e.code.views)
     expect(f"an exact name in the code is answered with its place ({piece['name']})", any(line.startswith(f"CODE {piece['name']}  ") for line in lookup(e, piece["name"])))
+    # A listed Swift path that cannot be read for a reason other than deletion is an OwnerError,
+    # not a silently shorter file list. A directory at a .swift path raises IsADirectoryError.
+    with tempfile.TemporaryDirectory(prefix="ew-ui-owner-") as tmp:
+        root = Path(tmp)
+        (root / "Sources/EnviousWisprAppKit").mkdir(parents=True)
+        (root / "Sources/EnviousWisprAppKit/Page.swift").write_text("struct Page: View {\n  var body: some View { Text(\"x\") }\n}\n")
+        (root / "Sources/EnviousWisprAppKit/Broken.swift").mkdir()
+        work = Path(tmp) / "cwd"
+        work.mkdir()
+        real_run, real_repo, real_cwd = run, REPO, Path.cwd()
+        globals()["REPO"], globals()["run"] = root, lambda *args: "Sources/EnviousWisprAppKit/Page.swift\nSources/EnviousWisprAppKit/Broken.swift\nSources/EnviousWisprAppKit/Gone.swift\n"
+        os.chdir(work)
+        try:
+            try:
+                Code()
+                raised = None
+            except OwnerError as error:
+                raised = str(error)
+            expect("an unreadable listed Swift path raises OwnerError naming the path", raised is not None and "Broken.swift" in raised)
+        finally:
+            os.chdir(real_cwd)
+            globals()["REPO"], globals()["run"] = real_repo, real_run
     kept, shot["view"] = shot.get("view"), "NoSuchViewAnywhere"
     expect("a renamed view fails the check", any("NoSuchViewAnywhere" in p for p in check(e)))
     expect("a renamed view is reported on the card", any("BROKEN LINK" in line for line in picture_lines(e, shot, 10)))

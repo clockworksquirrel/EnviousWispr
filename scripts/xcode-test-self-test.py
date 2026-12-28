@@ -1273,6 +1273,37 @@ print(json.dumps({'testNodes': [{'nodeType': 'Test Plan', 'children': nodes}]}))
         self.assertIn('on m1\n==> log: ' + str(lane / 'xcode-test-debug.log'), said[1])
         self.assertEqual([lookup('--host', name)[0] for name in ('m1', 'local', 'm6')], [3, 0, 0])
 
+    def test_a_remote_result_with_ignored_inputs_is_not_saved(self):
+        self.memory_fixture()
+        state, note = self.root / 'state', self.root / 'note'
+        lane = self.root / 'fetched/lane'
+        lane.mkdir(parents=True)
+        (lane / 'run-result.json').write_text(json.dumps(
+            {'outcome': 'pass', 'tests': 3, 'failures': [], 'log': '/their/path/xcode-test-debug.log'}))
+
+        def memory(*args):
+            done = subprocess.run([sys.executable, str(self.root / 'scripts/lib/run-memory.py'), *args],
+                                  env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  timeout=15)
+            return done.returncode, done.stdout
+
+        def lookup():
+            return memory('lookup', '--state', str(state), '--root', str(self.root), '--lane', 'Debug', '--', *self.A)
+
+        (self.root / 'Tests').mkdir(exist_ok=True)
+        (self.root / 'Tests/clip.wav').write_text('one')
+        self.assertEqual(lookup()[0], 0)
+        note.write_text(json.dumps({'tree': self.git('rev-parse', 'HEAD^{tree}'), 'results': str(lane.parent)}))
+        _, said = memory('record', '--state', str(state), '--host', 'm1', '--run-exit', '0', '--remote-file', str(note))
+        self.assertIn('remote result not saved, because ignored inputs did not ship', said)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(lookup()[0], 0)
+        # With no ignored inputs under the compiled roots, the remote result is still saved.
+        (self.root / 'Tests/clip.wav').unlink()
+        self.assertEqual(lookup()[0], 0)
+        memory('record', '--state', str(state), '--host', 'm1', '--run-exit', '0', '--remote-file', str(note))
+        self.assertEqual(lookup()[0], 3)
+
 
 class EvalCompileContract(unittest.TestCase):
     """The real compile-eval-packages.sh against a recorded `swift` and pin seeder:
