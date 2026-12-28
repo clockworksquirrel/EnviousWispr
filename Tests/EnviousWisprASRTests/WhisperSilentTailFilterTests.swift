@@ -435,4 +435,27 @@ struct WhisperSilentTailFilterTests {
     #expect(dropped.dropped == 1)
     #expect(dropped.result.text == "Let's ship on Friday.")
   }
+
+  @Test("v2 rule b: speech past the decoded real end cannot support a trailing segment")
+  func v2RuleBExcludedSpeechDoesNotCount() {
+    // Decoded real audio ends at 4000 ms. The final segment 1800..<1900 ms is widened to
+    // 1550..<2150 ms: 100 ms of speech inside the real audio (1600..<1700) plus 200 ms of
+    // speech AFTER the real end (4000..<4200) that straddles the widened end. Only the 100 ms
+    // inside the decoded real audio counts, under 120 ms, so the segment is dropped. Counting
+    // excluded speech would have kept it (300 ms). The segment ends 2100 ms before the real
+    // end, so rules a and c do not fire.
+    let samples = Self.audio([(1000, Self.tone), (1500, Self.voice), (1500, Self.tone)])
+    let spans: [Range<Int>] = [25_600..<27_200, 64_000..<67_200]
+    let input = Self.run([Self.spoken, Self.segment(1800, 1900, "Thank you.")])
+    let result = Self.filter(input, samples, realEnd: 64_000, speechSpans: spans)
+    #expect(result.dropped == 1)
+    #expect(result.result.text == "Let's ship on Friday.")
+    // Same segment with 120 ms of speech inside the decoded real audio is kept.
+    let inRangeSpans: [Range<Int>] = [25_600..<28_000, 64_000..<67_200]
+    #expect(
+      Self.filter(
+        Self.run([Self.spoken, Self.segment(1800, 1900, "Thank you.")]), samples,
+        realEnd: 64_000, speechSpans: inRangeSpans
+      ).dropped == 0)
+  }
 }
