@@ -136,6 +136,23 @@ private struct CountingReplayDriver: WhisperExecutorDriving {
 
 private struct ReplayDetectorError: Error {}
 
+/// Live dictation shape: the capture VAD (`SilenceDetector` with the app's shipped defaults:
+/// 1.5 s silence timeout, sensitivity 0.5, energy gate on) produces the `speechSegments` the
+/// kernel hands the backend's `TranscriptionOptions`. This replay runs the same pass over whole
+/// 4096-sample chunks and closes open speech at the capture end, matching `VADMonitorLoop`.
+private func replayCaptureSegments(
+  _ samples: [Float], detector: SilenceDetector
+) async -> [SpeechSegment] {
+  await detector.reset()
+  var offset = 0
+  while offset + SilenceDetector.chunkSize <= samples.count {
+    _ = await detector.processChunk(Array(samples[offset..<(offset + SilenceDetector.chunkSize)]))
+    offset += SilenceDetector.chunkSize
+  }
+  await detector.finalizeSegments(totalSampleCount: samples.count)
+  return await detector.speechSegments
+}
+
 private struct TailReplayItem: Decodable {
   let id: String
   let path: String
@@ -205,7 +222,7 @@ struct WhisperTailReplayHarnessTests {
     "replays the manifest through every arm and records raw text",
     .enabled(
       if: TailReplayConfig.isConfigured && TailReplayConfig.refilterPath == nil
-        && TailReplayConfig.rescorePath == nil),
+        && TailReplayConfig.rescorePath == nil && !TailReplayConfig.spansOnly),
     .tags(.realBoundary), .realBoundaryRun
   )
   func replay() async throws {
@@ -263,10 +280,17 @@ struct WhisperTailReplayHarnessTests {
     var dictationBackends: [String: TranscribeCppWhisperBackend<CountingReplayDriver>] = [:]
     var dictationDrivers: [String: CountingReplayDriver] = [:]
     var dictationSpanID: [String: OSAllocatedUnfairLock<String?>] = [:]
+    // Live capture VAD: the dictation SilenceDetector with the app's shipped defaults, one per
+    // dictation arm, run over each clip before the decode. Its segments are the speechSegments
+    // live dictation passes in TranscriptionOptions.
+    var captureVADs: [String: SilenceDetector] = [:]
     // The loaded model is freed on every exit: a failed clip, an error or a cancellation.
     try await ReplayCleanup.run({
     if usesDictation {
       let bundle = try pinnedVADBundle()
+      // Shipped dictation VAD defaults (`SettingsDefaultValues`: 1.5 s silence timeout,
+      // sensitivity 0.5, energy gate on). The ASR test target does not link Services.
+      let captureVADConfig = SmoothedVADConfig.fromSensitivity(0.5, energyGate: true)
       for arm in dictationArms {
         let replayDriver = CountingReplayDriver()
         let backend = TranscribeCppWhisperBackend(
@@ -305,6 +329,9 @@ struct WhisperTailReplayHarnessTests {
         try #require(await backend.isReady)
         dictationBackends[arm] = backend
         dictationDrivers[arm] = replayDriver
+        let captureVAD = SilenceDetector(silenceTimeout: 1.5, vadConfig: captureVADConfig)
+        try await captureVAD.prepare()
+        captureVADs[arm] = captureVAD
       }
     }
     for rep in 0..<TailReplayConfig.reps {
@@ -344,14 +371,16 @@ struct WhisperTailReplayHarnessTests {
             continue
           }
           if (arm == "dictation" || arm == "dictation_before"), let backend = dictationBackends[arm],
-            let replayDriver = dictationDrivers[arm]
+            let replayDriver = dictationDrivers[arm], let captureVAD = captureVADs[arm]
           {
             let nativeBefore = replayDriver.entries.withLock { $0 }
             let start = ContinuousClock.now
-            // Live-app dictation shape: empty speechSegments means the whole capture is the
-            // envelope; the backend's own detector call supplies the trim and VAD spans.
+            // Live-app dictation shape: the capture VAD's speechSegments set the decode
+            // envelope, exactly as the kernel hands them to transcriptionOptions, and the
+            // backend's own detector call supplies the trim and VAD spans.
+            let speechSegments = await replayCaptureSegments(samples, detector: captureVAD)
             let options = TranscriptionOptions(
-              language: item.language, enableTimestamps: true, speechSegments: [])
+              language: item.language, enableTimestamps: true, speechSegments: speechSegments)
             dictationSpanID[arm]?.withLock { $0 = item.id }
             let result = try await backend.transcribe(
               audioSamples: samples, options: options, onInferenceEntered: nil)

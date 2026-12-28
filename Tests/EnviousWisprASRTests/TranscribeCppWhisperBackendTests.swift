@@ -516,6 +516,63 @@ struct TranscribeCppWhisperBackendTests {
         sampleCount: 64_000) == 64_000)
   }
 
+  @Test("batch trim: a trim that would leave no real audio is declined and the envelope is decoded")
+  func batchTrimDeclinesEmptyRealRange() async throws {
+    let driver = FakeWhisperDriver()
+    let backend = Self.makeBackend(driver)
+    try await backend.prepare()
+    // Capture-time segments place the envelope 20_000..<64_000, more than 1 s after the last
+    // detector span (0..<100): last end + 16_000 = 16_100 <= envelope start, so the trim would
+    // leave only padding. The whole nonempty envelope is decoded instead: 44_000 + 8_000.
+    let options = TranscriptionOptions(
+      language: "en", speechSegments: [SpeechSegment(startSample: 20_000, endSample: 64_000)])
+    await backend.setMeetingSpeechSpans(Self.installDetector([0..<100]))
+    driver.runOutcome = { _, _ in Self.run("hello there") }
+    let result = try await backend.transcribe(
+      audioSamples: Self.speechInSilence, options: options, onInferenceEntered: nil)
+    #expect(driver.lastSampleCount == 44_000 + 8_000)
+    #expect(result.text == "hello there")
+    // Direct check: an envelope that starts more than 1 s after the last detector span
+    // declines the trim (candidate 32_000 <= envelope start 40_000) and keeps the envelope. A
+    // candidate at the envelope start declines too; one past it trims to the candidate.
+    #expect(
+      Backend.trimEndSample(envelope: 40_000..<64_000, speechSpans: [0..<16_000], sampleCount: 64_000)
+        == 64_000)
+    #expect(
+      Backend.trimEndSample(envelope: 40_000..<64_000, speechSpans: [0..<24_000], sampleCount: 64_000)
+        == 64_000)
+    #expect(
+      Backend.trimEndSample(envelope: 40_000..<64_000, speechSpans: [0..<24_001], sampleCount: 64_000)
+        == 40_001)
+  }
+
+  @Test("batch VAD detection: spans emptied by clamping fail open to the untrimmed decode")
+  func batchClampedEmptySpansFailOpen() async throws {
+    let driver = FakeWhisperDriver()
+    let backend = Self.makeBackend(driver)
+    try await backend.prepare()
+    // The raw detector output is nonempty, but its only span clamps to nothing: clamped first,
+    // then empty means nil, so the untrimmed decode and the RMS rule run, and no segments drop.
+    let options = TranscriptionOptions(
+      language: "en", enableTimestamps: true,
+      speechSegments: [SpeechSegment(startSample: 16_000, endSample: 64_000)])
+    await backend.setMeetingSpeechSpans(Self.installDetector([70_000..<80_000]))
+    driver.runOutcome = { _, _ in
+      Self.run(
+        "hello there Thank you.",
+        segments: [
+          TranscribeCppSegment(startMs: 300, endMs: 1_100, text: " hello there"),
+          TranscribeCppSegment(startMs: 1_800, endMs: 2_400, text: " Thank you."),
+        ])
+    }
+    let result = try await backend.transcribe(
+      audioSamples: Self.speechInSilence, options: options, onInferenceEntered: nil)
+    #expect(driver.lastSampleCount == 48_000 + 8_000)
+    // The RMS rule ran as today (it drops this unvoiced tail), never v2 with zero spans.
+    #expect(result.text == "hello there")
+    #expect(result.silentTailDropped == 1)
+  }
+
   @Test("batch VAD filter: an invented trailing sentence is dropped under the VAD rule")
   func batchVADDropsInventedTail() async throws {
     let driver = FakeWhisperDriver()

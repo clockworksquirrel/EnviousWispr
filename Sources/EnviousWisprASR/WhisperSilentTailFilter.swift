@@ -161,9 +161,11 @@ enum WhisperSilentTailFilter {
       // Rule a: it starts in the padding (at or after the real end minus the tolerance), so
       // only synthetic silence is under its start. No voicing requirement.
       if start >= endMs - afterEndToleranceMs { return true }
-      // Rule b: its span widened by the margin on both sides overlaps too little speech.
-      let widenedLower = start - marginMs
-      let widenedUpper = end + marginMs
+      // Rule b: its span widened by the margin on both sides overlaps too little speech. Only
+      // the decoded real audio (segmentOffsetSamples..<realEndSample) can support it: speech
+      // outside that interval was not given to the decoder, so it cannot support a tail.
+      let widenedLower = max(start - marginMs, offsetMs)
+      let widenedUpper = min(end + marginMs, endMs)
       let overlapMs =
         Double(speechSamples(in: speechSpans, overMs: widenedLower..<widenedUpper)) / sampleRate
         * 1000

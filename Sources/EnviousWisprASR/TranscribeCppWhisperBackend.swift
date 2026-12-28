@@ -619,22 +619,35 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
   }
 
   /// Silero speech spans of the batch dictation capture, on its own timeline, or nil when the
-  /// detector cannot run. Fail open: any error other than cancellation means nil (the decode
-  /// proceeds exactly as before, untrimmed, with the RMS tail rule). Cancellation is cancellation
-  /// and is rethrown, because a cancelled caller must never pay for or receive a decode.
+  /// detector cannot run. Fail open: any error other than cancellation (or no usable span after
+  /// clamping) means nil (the decode proceeds exactly as before, untrimmed, with the RMS tail
+  /// rule), and the failure is logged counts-only so the fix cannot switch itself off unseen.
+  /// Cancellation is cancellation and is rethrown, because a cancelled caller must never pay
+  /// for or receive a decode.
   static func batchSpeechSpans(
     samples: [Float], detectSpeech: MeetingSpeechSpans?
   ) async throws -> [Range<Int>]? {
     guard let detectSpeech else { return nil }
     try Task.checkCancellation()
+    let started = ContinuousClock.now
     do {
       let spans = try await detectSpeech(samples)
       if Task.isCancelled { throw CancellationError() }
-      return spans.isEmpty ? nil : Self.clampedSpeechSpans(spans, sampleCount: samples.count)
+      let elapsedMs = Int((ContinuousClock.now - started) / .milliseconds(1))
+      let clamped = Self.clampedSpeechSpans(spans, sampleCount: samples.count)
+      await AppLogger.shared.log(
+        "whisper_tail_vad done ms=\(elapsedMs) samples=\(samples.count) spans=\(clamped.count)",
+        level: .info, category: "TranscribeCppWhisper")
+      return clamped.isEmpty ? nil : clamped
     } catch is CancellationError {
       throw CancellationError()
     } catch {
       if Task.isCancelled { throw CancellationError() }
+      let elapsedMs = Int((ContinuousClock.now - started) / .milliseconds(1))
+      let label = String(describing: type(of: error))
+      await AppLogger.shared.log(
+        "whisper_tail_vad unavailable error=\(label) ms=\(elapsedMs) samples=\(samples.count)",
+        level: .info, category: "TranscribeCppWhisper")
       return nil
     }
   }
@@ -655,6 +668,9 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
   ) -> Int {
     guard let lastEnd = speechSpans?.map(\.upperBound).max() else { return envelope.upperBound }
     let candidate = lastEnd + WhisperSilentTailFilter.trimAfterSpeechSamples
+    // A trim that would leave no real audio in front of the padding is declined: the whole
+    // nonempty envelope is decoded instead.
+    if candidate <= envelope.lowerBound { return envelope.upperBound }
     let clamped = max(envelope.lowerBound, min(envelope.upperBound, candidate))
     return min(clamped, sampleCount)
   }
