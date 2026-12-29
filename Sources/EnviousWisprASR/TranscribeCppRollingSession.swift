@@ -86,6 +86,13 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
   /// the last speech trimmed, plan §18): segment times are relative to `from`; the owner
   /// filters against the whole `window` with `to` as the real end.
   typealias DecodeFrom = @Sendable ([Float], Int, Int) async throws -> TranscribeCppRunResult
+  /// Silero speech spans of the capture handed to `finalize`, on that array's own sample
+  /// timeline. Runs once at stop; nil (the default) keeps today's release unchanged.
+  package typealias SpeechSpans = @Sendable ([Float]) async throws -> [Range<Int>]
+  /// One decode of `samples` with the capture's speech spans shifted onto `samples`' own
+  /// timeline (clamped to it), for the terminal flush when the detector ran.
+  package typealias DecodeWithSpeechSpans = @Sendable ([Float], [Range<Int>]) async throws
+    -> TranscribeCppRunResult
 
   /// Meeting transcript sessions only (#4254 plan §16.2, §16.6): live speech detection.
   struct MeetingSpeech: Sendable {
@@ -118,6 +125,10 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
   private let cadence: Duration
   private let publication: Publication?
   private let meetingSpeech: MeetingSpeech?
+  /// Speech spans of the capture, run at finalize (heart mode only). Nil: today's release.
+  private let speechSpans: SpeechSpans?
+  /// The flush decode with the capture's spans on the window's own timeline; nil uses `decode`.
+  private let decodeWithSpeechSpans: DecodeWithSpeechSpans?
   /// This run's speech detection (meeting sessions only).
   private var speechGate: MeetingLiveSpeechGate?
   /// #4254 plan §18 point 7, meeting sessions only: the absolute input interval of the last
@@ -177,18 +188,22 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
 
   /// Every committed unit's text, in order; the transcript prefix. Only grows.
   private var committedText = ""
-  /// Committed units whose audio is still inside the buffer, with their segment's end.
-  private var committedInBuffer: [(unit: RollingUnit, end: Float)] = []
+  /// Committed units whose audio is still inside the buffer, with their segment's absolute
+  /// span (seconds on the capture timeline).
+  private var committedInBuffer: [(unit: RollingUnit, start: Float, end: Float)] = []
   /// Committed text whose audio has scrolled out of the buffer.
   private var scrolledOutText = ""
+  /// The scrolled-out committed units, in order, with their segment spans: heart mode only
+  /// (preview mode bounds its text and never finalizes). A ghost can scroll out before stop.
+  private var scrolledOutUnits: [(unit: RollingUnit, start: Float, end: Float)] = []
   /// End (seconds) of the last committed segment.
   private var lastCommittedEnd: Float = 0
   /// Buffer origin (seconds); moves only at a trim.
   private var bufferStart: Float = 0
   /// The previous cycle's units after the committed cut (agreement state).
   private var previousHypothesis: [RollingUnit] = []
-  /// This cycle's held-back units and the end of the segment each belongs to.
-  private var heldBack: [(unit: RollingUnit, end: Float)] = []
+  /// This cycle's held-back units and the span of the segment each belongs to.
+  private var heldBack: [(unit: RollingUnit, start: Float, end: Float)] = []
   /// Set when a forced advance discarded audio whose words never committed.
   private var discardedUnstableAudio = false
 
@@ -223,12 +238,15 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
 
   init(
     decode: @escaping Decode, cadence: Duration = .seconds(1), publication: Publication? = nil,
-    meetingSpeech: MeetingSpeech? = nil
+    meetingSpeech: MeetingSpeech? = nil, speechSpans: SpeechSpans? = nil,
+    decodeWithSpeechSpans: DecodeWithSpeechSpans? = nil
   ) {
     self.decode = decode
     self.cadence = cadence
     self.publication = publication
     self.meetingSpeech = meetingSpeech
+    self.speechSpans = speechSpans
+    self.decodeWithSpeechSpans = decodeWithSpeechSpans
   }
 
   // MARK: Test observability (actor state, not decoder timing)
@@ -299,6 +317,7 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     committedText = ""
     committedInBuffer = []
     scrolledOutText = ""
+    scrolledOutUnits = []
     lastCommittedEnd = 0
     bufferStart = 0
     previousHypothesis = []
@@ -365,11 +384,32 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     let (samples, count) = await provider()
     guard isCurrent(run) else { return cancelledResult() }
 
+    // S6: Silero speech spans of the capture, run once at stop (heart mode only: the preview
+    // never finalizes and keeps its bounded text). Fail open: a detector error other than
+    // cancellation leaves today's release unchanged. Cancellation releases nothing.
+    let spans: [Range<Int>]?
+    if publication == nil {
+      do {
+        spans = try await tailSpeechSpans(samples: samples, count: count)
+      } catch is CancellationError {
+        return cancelledResult()
+      } catch {
+        spans = nil
+      }
+      guard isCurrent(run) else { return cancelledResult() }
+    } else {
+      spans = nil
+    }
+
     // The flush window obeys the same bound as every loop window.
     retain(realAudioEnd: Float(count) / Self.sampleRate)
     // A forced advance dropped words that never committed: releasing would ship a hole.
     if discardedUnstableAudio {
       return fallback(strategy: "streaming_window_overflow_fallback", tailMs: 0)
+    }
+
+    if let spans {
+      return await finalizeWithSpans(spans, samples: samples, count: count, run: run)
     }
 
     let releaseText = heldBack.reduce(committedText) { Self.join($0, $1.unit.text) }
@@ -422,6 +462,211 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
       guard isCurrent(run) else { return cancelledResult() }
       return fallback(
         strategy: "streaming_flush_failed", tailMs: Self.milliseconds(since: flushStart))
+    }
+  }
+
+  /// Stop release with Silero speech spans. Units whose segment lacks speech support (VAD tail
+  /// filter v2 rules a, b, c, with the real end at the last speech span plus the 1.0 s trim
+  /// allowance) are removed before release, including scrolled-out units, so a ghost committed
+  /// over a silent tail or a pause is gone. The flush decode runs only when the retained buffer
+  /// still holds speech, with the spans on the window's own timeline so the filter's v2 rules
+  /// apply there too, and its segments are held to the same support rules.
+  private func finalizeWithSpans(
+    _ spans: [Range<Int>], samples: [Float], count: Int, run: Int
+  ) async -> IncrementalResult {
+    let realEndSample = Self.trimEndSample(spans: spans, count: count)
+    // A capture that runs more than the 1.0 s trim allowance past the last speech was decoded
+    // over a long silent tail by the loop's untrimmed windows, where the model invents closing
+    // words. Decode the capture trimmed to the same allowance the batch path uses, with the
+    // spans on the trimmed input for the filter's v2 rules, and release that text.
+    if count > realEndSample {
+      return await finalizeTrimmedTail(
+        spans, samples: samples, count: count, trimEndSample: realEndSample, run: run)
+    }
+    let allUnits = scrolledOutUnits + committedInBuffer + heldBack
+    let keep = Self.supportMask(allUnits, realEndSample: realEndSample, spans: spans)
+    let keptAll = zip(allUnits, keep).filter { $0.1 }.map(\.0)
+    let scrolledCount = scrolledOutUnits.count
+    let keptScrolled = zip(scrolledOutUnits, keep.prefix(scrolledCount)).filter { $0.1 }.map(\.0)
+    let dropped = keep.filter { !$0 }.count
+    if dropped > 0 {
+      await AppLogger.shared.log(
+        "whisper_silent_tail dropped=\(dropped) route=rolling_release", level: .info,
+        category: "TranscribeCppWhisper")
+    }
+    let releaseText = Self.text(of: keptAll)
+    let cleanedScrolledText = Self.text(of: keptScrolled)
+    let releasedEnd = keptAll.last?.end ?? 0
+
+    // The flush window runs from the buffer origin to the capture end. With spans, audio after
+    // the last speech span (plus the detector's own padding) is non-speech: when the window
+    // starts there, the release already holds every word and a decode could only invent one.
+    let windowStart = Self.originSample(bufferStart, count: count, samples: samples)
+    let lastSpeechEnd = spans.map(\.upperBound).max() ?? 0
+    if lastSpeechEnd <= windowStart + AudioConstants.speechPaddingSamples {
+      return result(text: releaseText, samplesCovered: count, tailDecodeMs: 0)
+    }
+
+    // Existing caught-up rule, on the cleaned release's own coverage.
+    let unheardStart = Self.originSample(releasedEnd, count: count, samples: samples)
+    let unheard = Self.audio(samples, count: count, from: unheardStart)
+    let unheardSec = Float(unheard.count) / Self.sampleRate
+    if unheardSec < Self.minVoicedTailSec || Self.rms(unheard) <= Self.tailEnergyFloor {
+      return result(text: releaseText, samplesCovered: count, tailDecodeMs: 0)
+    }
+
+    // Fresh speech at stop: ONE decode of the retained, context-bearing buffer, with the
+    // capture's spans shifted onto the window's own timeline for the filter's v2 rules.
+    let flushStart = ContinuousClock.now
+    let window = Self.audio(samples, count: count, from: windowStart)
+    let windowSpans = Self.shiftedSpans(spans, by: -windowStart, sampleCount: window.count)
+    let decode = self.decode
+    let decodeWithSpans = self.decodeWithSpeechSpans
+    let flush: Task<TranscribeCppRunResult, Error>
+    if let decodeWithSpans {
+      flush = Task { try await decodeWithSpans(window, windowSpans) }
+    } else {
+      flush = Task { try await decode(window) }
+    }
+    flushTask = flush
+    defer { if flushTask == flush { flushTask = nil } }
+    do {
+      let decoded = try await withTaskCancellationHandler {
+        try await flush.value
+      } onCancel: {
+        flush.cancel()
+      }
+      // A decode that finished despite a cancel is still not released.
+      guard isCurrent(run) else { return cancelledResult() }
+      let tailMs = Self.milliseconds(since: flushStart)
+      let originSec = Float(windowStart) / Self.sampleRate
+      let realEnd = Float(window.count) / Self.sampleRate
+      let spaced = Self.spacedTexts(of: decoded)
+      let segments: [(start: Float, end: Float, text: String)] = zip(decoded.segments, spaced)
+        .filter { Float($0.0.startMs) / 1000 < realEnd }
+        .map {
+          (
+            start: originSec + Float($0.0.startMs) / 1000,
+            end: originSec + min(Float($0.0.endMs) / 1000, realEnd), text: $0.1
+          )
+        }
+      let kept = Self.keptSegments(segments, realEndSample: realEndSample, spans: spans)
+      let bufferText = kept.reduce("") { Self.join($0, $1.text) }
+      guard !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return fallback(strategy: "streaming_buffer_empty_fallback", tailMs: tailMs)
+      }
+      // The cleaned scrolled-out prefix plus the buffer decode IS the transcript (committed
+      // text in the buffer is re-decoded inside `bufferText`; never add both).
+      var released = result(
+        text: Self.join(cleanedScrolledText, bufferText), samplesCovered: count,
+        tailDecodeMs: tailMs)
+      // #3801: this flush decode supplied the released text; carry its filter count.
+      released.silentTailDropped = decoded.silentTailDropped
+      return released
+    } catch {
+      _ = await flush.result  // a cancelled caller still waits for the native return
+      guard isCurrent(run) else { return cancelledResult() }
+      return fallback(
+        strategy: "streaming_flush_failed", tailMs: Self.milliseconds(since: flushStart))
+    }
+  }
+
+  /// Long non-speech tail: ONE decode of the capture trimmed to `trimEndSample` (the last
+  /// speech span end plus the 1.0 s trim allowance, the batch path's cut), with the capture's
+  /// spans on the trimmed input's own timeline so the VAD tail filter v2 applies. Its segments
+  /// are then held to the same support rules, which also removes a word invented in a pause.
+  private func finalizeTrimmedTail(
+    _ spans: [Range<Int>], samples: [Float], count: Int, trimEndSample: Int, run: Int
+  ) async -> IncrementalResult {
+    let flushStart = ContinuousClock.now
+    let firstSample = Self.firstSample(count: count, samples: samples)
+    let input = Self.audio(samples, count: count, from: firstSample)
+    let trimmedCount = max(0, min(input.count, trimEndSample - firstSample))
+    let trimmed = Array(input.prefix(trimmedCount))
+    guard !trimmed.isEmpty else {
+      return fallback(strategy: "streaming_buffer_empty_fallback", tailMs: 0)
+    }
+    let trimmedSpans = Self.shiftedSpans(spans, by: -firstSample, sampleCount: trimmed.count)
+    let decode = self.decode
+    let decodeWithSpans = self.decodeWithSpeechSpans
+    let flush: Task<TranscribeCppRunResult, Error>
+    if let decodeWithSpans {
+      flush = Task { try await decodeWithSpans(trimmed, trimmedSpans) }
+    } else {
+      flush = Task { try await decode(trimmed) }
+    }
+    flushTask = flush
+    defer { if flushTask == flush { flushTask = nil } }
+    do {
+      let decoded = try await withTaskCancellationHandler {
+        try await flush.value
+      } onCancel: {
+        flush.cancel()
+      }
+      // A decode that finished despite a cancel is still not released.
+      guard isCurrent(run) else { return cancelledResult() }
+      let tailMs = Self.milliseconds(since: flushStart)
+      let originSec = Float(firstSample) / Self.sampleRate
+      let realEnd = Float(trimmed.count) / Self.sampleRate
+      let spaced = Self.spacedTexts(of: decoded)
+      let segments: [(start: Float, end: Float, text: String)] = zip(decoded.segments, spaced)
+        .filter { Float($0.0.startMs) / 1000 < realEnd }
+        .map {
+          (
+            start: originSec + Float($0.0.startMs) / 1000,
+            end: originSec + min(Float($0.0.endMs) / 1000, realEnd), text: $0.1
+          )
+        }
+      let kept = Self.keptSegments(segments, realEndSample: trimEndSample, spans: spans)
+      let text = kept.reduce("") { Self.join($0, $1.text) }
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return fallback(strategy: "streaming_buffer_empty_fallback", tailMs: tailMs)
+      }
+      var released = result(text: text, samplesCovered: count, tailDecodeMs: tailMs)
+      // #3801: this decode supplied the released text; carry its filter count.
+      released.silentTailDropped = decoded.silentTailDropped
+      return released
+    } catch {
+      _ = await flush.result  // a cancelled caller still waits for the native return
+      guard isCurrent(run) else { return cancelledResult() }
+      return fallback(
+        strategy: "streaming_flush_failed", tailMs: Self.milliseconds(since: flushStart))
+    }
+  }
+
+  /// Runs the capture's speech-span detector once at stop, clamped and sorted onto the
+  /// capture's absolute sample timeline. nil when no detector is installed, or (fail open) when
+  /// it fails with any error other than cancellation; cancellation is rethrown.
+  private func tailSpeechSpans(samples: [Float], count: Int) async throws -> [Range<Int>]? {
+    guard let speechSpans else { return nil }
+    let started = ContinuousClock.now
+    do {
+      let raw = try await speechSpans(samples)
+      if Task.isCancelled { throw CancellationError() }
+      let first = Self.firstSample(count: count, samples: samples)
+      let clamped = WhisperSilentTailFilter.clampedSpeechSpans(raw, sampleCount: samples.count)
+      let absolute = clamped.map { span -> Range<Int> in
+        let lower = min(count, span.lowerBound + first)
+        let upper = min(count, span.upperBound + first)
+        return lower..<max(lower, upper)
+      }.filter { !$0.isEmpty }
+      let elapsedMs = Self.milliseconds(since: started)
+      await AppLogger.shared.log(
+        "whisper_tail_vad done ms=\(elapsedMs) samples=\(samples.count) spans=\(absolute.count)"
+          + " route=rolling",
+        level: .info, category: "TranscribeCppWhisper")
+      return absolute.isEmpty ? nil : absolute
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      if Task.isCancelled { throw CancellationError() }
+      let elapsedMs = Self.milliseconds(since: started)
+      let label = String(describing: type(of: error))
+      await AppLogger.shared.log(
+        "whisper_tail_vad unavailable error=\(label) ms=\(elapsedMs) samples=\(samples.count)"
+          + " route=rolling",
+        level: .info, category: "TranscribeCppWhisper")
+      return nil
     }
   }
 
@@ -655,12 +900,16 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     if commitCount > 0 {
       for unit in fresh[0..<commitCount] {
         appendTranscript(&committedText, unit.text)
-        committedInBuffer.append((unit, segments[unit.segment].end))
+        let segment = segments[unit.segment]
+        committedInBuffer.append((unit: unit, start: segment.start, end: segment.end))
       }
       lastCommittedEnd = max(lastCommittedEnd, segments[fresh[commitCount - 1].segment].end)
     }
     let remaining = Array(fresh[commitCount...])
-    heldBack = remaining.map { ($0, segments[$0.segment].end) }
+    heldBack = remaining.map {
+      let segment = segments[$0.segment]
+      return (unit: $0, start: segment.start, end: segment.end)
+    }
     previousHypothesis = remaining
     // Before retention: a forced advance below must follow this decode's genuine commits.
     // Strings are built only for a transcript owner, never on dictation's decodes.
@@ -686,7 +935,7 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     let newOrigin = Float(through) / Self.sampleRate - Self.minRetainedBufferSec
     guard newOrigin > bufferStart else { return }
     for entry in committedInBuffer where entry.end <= newOrigin {
-      appendTranscript(&scrolledOutText, entry.unit.text)
+      scrollOut(entry)
     }
     committedInBuffer.removeAll { $0.end <= newOrigin }
     bufferStart = newOrigin
@@ -696,6 +945,13 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     releaseAudio()
   }
 
+  /// A committed unit leaving the retained buffer: its text moves to the scrolled-out prefix,
+  /// and in heart mode its segment span is kept so finalize's span check can still drop it.
+  private func scrollOut(_ entry: (unit: RollingUnit, start: Float, end: Float)) {
+    if publication == nil { scrolledOutUnits.append(entry) }
+    appendTranscript(&scrolledOutText, entry.unit.text)
+  }
+
   private func retain(realAudioEnd: Float) {
     guard realAudioEnd - bufferStart > Self.bufferTrimSec else { return }
     let retentionLine = realAudioEnd - Self.minRetainedBufferSec
@@ -703,7 +959,7 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
       boundary > bufferStart
     {
       for entry in committedInBuffer where entry.end <= boundary {
-        appendTranscript(&scrolledOutText, entry.unit.text)
+        scrollOut(entry)
       }
       committedInBuffer.removeAll { $0.end <= boundary }
       bufferStart = boundary
@@ -716,7 +972,7 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
     // advance to the retention line anyway. Committed words before it scroll out; the
     // unstable words there never commit, and their agreement state goes with them.
     for entry in committedInBuffer where entry.end <= retentionLine {
-      appendTranscript(&scrolledOutText, entry.unit.text)
+      scrollOut(entry)
     }
     committedInBuffer.removeAll { $0.end <= retentionLine }
     // #4254: a forced move is never recognition coverage, including for the decode whose own
@@ -967,6 +1223,86 @@ package actor TranscribeCppRollingSession: WhisperIncrementalSession {
       cursor = end
     }
     return units
+  }
+
+  // MARK: - Speech-span release support (S6)
+
+  /// The decoder input's real end on the capture: the last speech span end plus the 1.0 s trim
+  /// allowance, clamped to the capture. Same rule as the batch dictation trim.
+  static func trimEndSample(spans: [Range<Int>], count: Int) -> Int {
+    guard let lastEnd = spans.map(\.upperBound).max() else { return count }
+    return min(count, lastEnd + WhisperSilentTailFilter.trimAfterSpeechSamples)
+  }
+
+  /// `spans` shifted by `offset` samples and clamped to `0..<sampleCount`, empty ones dropped.
+  static func shiftedSpans(
+    _ spans: [Range<Int>], by offset: Int, sampleCount: Int
+  ) -> [Range<Int>] {
+    let bounds = 0..<sampleCount
+    return spans.compactMap { span in
+      let lower = max(bounds.lowerBound, span.lowerBound + offset)
+      let upper = min(bounds.upperBound, span.upperBound + offset)
+      return lower < upper ? lower..<upper : nil
+    }
+  }
+
+  /// Whether a segment at `start..<end` (seconds on the capture timeline) lacks speech support
+  /// under the VAD tail filter v2 rules, with the real end at `realEndSample`.
+  static func lacksSpeechSupport(
+    start: Float, end: Float, realEndSample: Int, spans: [Range<Int>]
+  ) -> Bool {
+    guard
+      let lacks = WhisperSilentTailFilter.lacksSpeechSupport(
+        startMs: Double(start) * 1000, endMs: Double(end) * 1000, decodedStartMs: 0,
+        realEndMs: Double(realEndSample) / WhisperSilentTailFilter.sampleRate * 1000,
+        speechSpans: spans)
+    else { return false }
+    return lacks
+  }
+
+  /// One flag per unit: false when its segment lacks speech support. Units are grouped by
+  /// consecutive equal segment spans (a segment's units are contiguous and in order). The
+  /// opening group always stays, so a non-empty release is never emptied.
+  static func supportMask(
+    _ units: [(unit: RollingUnit, start: Float, end: Float)], realEndSample: Int,
+    spans: [Range<Int>]
+  ) -> [Bool] {
+    guard !units.isEmpty else { return [] }
+    var keep = [Bool](repeating: true, count: units.count)
+    var index = 0
+    var group = 0
+    while index < units.count {
+      let start = units[index].start
+      let end = units[index].end
+      var next = index
+      while next < units.count, units[next].start == start, units[next].end == end { next += 1 }
+      if group > 0,
+        lacksSpeechSupport(start: start, end: end, realEndSample: realEndSample, spans: spans)
+      {
+        for i in index..<next { keep[i] = false }
+      }
+      index = next
+      group += 1
+    }
+    return keep
+  }
+
+  /// The flush decode's segments (absolute spans on the capture timeline) that keep speech
+  /// support. Every unsupported segment is dropped; when none is supported the result is empty
+  /// and the caller falls back to the clean batch decode.
+  static func keptSegments(
+    _ segments: [(start: Float, end: Float, text: String)], realEndSample: Int,
+    spans: [Range<Int>]
+  ) -> [(start: Float, end: Float, text: String)] {
+    segments.filter {
+      !lacksSpeechSupport(
+        start: $0.start, end: $0.end, realEndSample: realEndSample, spans: spans)
+    }
+  }
+
+  /// Joins kept units in order, exactly as `committedText` was built from them.
+  static func text(of units: [(unit: RollingUnit, start: Float, end: Float)]) -> String {
+    units.reduce("") { Self.join($0, $1.unit.text) }
   }
 
   // MARK: - Results

@@ -676,9 +676,7 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
   /// Speech spans clamped to the capture and dropped when empty, sorted by start. Empty means
   /// no usable speech.
   static func clampedSpeechSpans(_ spans: [Range<Int>], sampleCount: Int) -> [Range<Int>] {
-    let bounds = 0..<sampleCount
-    return spans.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty }
-      .sorted { $0.lowerBound < $1.lowerBound }
+    WhisperSilentTailFilter.clampedSpeechSpans(spans, sampleCount: sampleCount)
   }
 
   /// The decoder input's end on the full capture: the current envelope end, pulled back to the
@@ -910,7 +908,23 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
     options: TranscriptionOptions, vendorDecodeOccupancy: VendorDecodeOccupancy,
     onDecode: ASRInferenceEntryObserver?
   ) async -> (any WhisperIncrementalSession)? {
+    await makeStreamingSession(
+      options: options, vendorDecodeOccupancy: vendorDecodeOccupancy, onDecode: onDecode,
+      cadence: .seconds(1))
+  }
+
+  /// `cadence`: how often the rolling loop pulls new audio (the live value is 1 s). The replay
+  /// harness passes a short cadence with a provider that reveals one second of audio per pull,
+  /// so a long corpus runs the same decode sequence without waiting wall-clock seconds.
+  package func makeStreamingSession(
+    options: TranscriptionOptions, vendorDecodeOccupancy: VendorDecodeOccupancy,
+    onDecode: ASRInferenceEntryObserver?, cadence: Duration
+  ) async -> (any WhisperIncrementalSession)? {
     guard let language = options.language, !language.isEmpty, isReady else { return nil }
+    // S6: the same Silero detector the batch dictation path uses (injectable through
+    // `setMeetingSpeechSpans`) runs on the full capture at rolling finalize, and the flush
+    // decode gets the capture's spans shifted onto its window for the filter's v2 rules.
+    let detectSpeech = meetingSpeechSpans
     // #2787: every decode the session issues (loop cycle or flush) is counted against the
     // shared occupancy through the native return, including a cancelled loop decode's drain.
     return TranscribeCppRollingSession(
@@ -918,6 +932,14 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
         try await vendorDecodeOccupancy.track {
           try await self.decodeForRollingSession(
             samples: samples, language: language, onDecode: onDecode)
+        }
+      },
+      cadence: cadence,
+      speechSpans: { samples in try await detectSpeech(samples) },
+      decodeWithSpeechSpans: { [self] samples, spans in
+        try await vendorDecodeOccupancy.track {
+          try await self.decodeForRollingSession(
+            samples: samples, language: language, onDecode: onDecode, speechSpans: spans)
         }
       })
   }
@@ -931,7 +953,8 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
   /// never reads idle while native work continues. `onDecode` fires inside the executor
   /// immediately before `transcribe_run`, after every cancellation check.
   func decodeForRollingSession(
-    samples: [Float], language: String, onDecode: ASRInferenceEntryObserver?
+    samples: [Float], language: String, onDecode: ASRInferenceEntryObserver?,
+    speechSpans: [Range<Int>]? = nil
   ) async throws -> TranscribeCppRunResult {
     guard !admissionClosed else { throw ASRError.notReady }
     inFlight += 1
@@ -949,7 +972,8 @@ package actor TranscribeCppWhisperBackend<Driver: WhisperExecutorDriving>: ASRBa
       // #3801: the loop and the flush both decode here, so both only ever see filtered
       // results. Nothing below throws, so the catch still sees only the native call's errors.
       let tail = WhisperSilentTailFilter.filter(
-        run, statsSamples: samples, segmentOffsetSamples: 0, realEndSample: samples.count)
+        run, statsSamples: samples, segmentOffsetSamples: 0, realEndSample: samples.count,
+        speechSpans: speechSpans)
       await Self.logSilentTail(tail.dropped, route: "rolling")
       var filtered = tail.result
       filtered.silentTailDropped = tail.dropped

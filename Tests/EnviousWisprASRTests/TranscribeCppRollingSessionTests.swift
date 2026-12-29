@@ -739,6 +739,241 @@ struct TranscribeCppRollingSessionTests {
     #expect(d.callSampleCounts.count == 2)
   }
 
+  // MARK: - Speech-span release (S6)
+
+  private struct SpanError: Error {}
+
+  private static func spanSession(
+    _ decode: @escaping TranscribeCppRollingSession.Decode,
+    spans: @escaping TranscribeCppRollingSession.SpeechSpans,
+    decodeWithSpans: TranscribeCppRollingSession.DecodeWithSpeechSpans? = nil
+  ) -> TranscribeCppRollingSession {
+    TranscribeCppRollingSession(
+      decode: decode, cadence: .milliseconds(1), speechSpans: spans,
+      decodeWithSpeechSpans: decodeWithSpans)
+  }
+
+  /// Records the input size and spans of each span-aware decode call.
+  final class SpanCalls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(samples: Int, spans: [Range<Int>])] = []
+    func record(samples: Int, spans: [Range<Int>]) {
+      lock.withLock { entries.append((samples, spans)) }
+    }
+    var calls: [(samples: Int, spans: [Range<Int>])] { lock.withLock { entries } }
+  }
+
+  private static func timedUnit(_ text: String, _ start: Float, _ end: Float)
+    -> (unit: RollingUnit, start: Float, end: Float)
+  {
+    (
+      unit: RollingUnit(text: text, key: text.trimmingCharacters(in: .whitespaces).lowercased(), segment: 0),
+      start: start, end: end
+    )
+  }
+
+  @Test("a long silent tail is re-decoded trimmed to last speech + 1.0 s, dropping a scrolled-out ghost")
+  func longTailTrimsAndDropsCommittedGhost() async {
+    let d = ScriptedDecoder([
+      [Self.native(0, 1800, " Hello world."), Self.native(2000, 2900, " Thank you.")],
+      [Self.native(0, 1800, " Hello world."), Self.native(2000, 2900, " Thank you.")],
+      [Self.native(0, 1800, " Hello world.")],
+    ])
+    let spans = SpanCalls()
+    let audio = Audio()
+    audio.set(Self.voiced(3))
+    let s = Self.spanSession(
+      d.decode, spans: { _ in [0..<32_000] },
+      decodeWithSpans: { samples, speechSpans in
+        spans.record(samples: samples.count, spans: speechSpans)
+        return try await d.decode(samples)
+      })
+    await s.start(audioSamplesProvider: audio.provider)
+    await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+    audio.set(Self.voiced(4))
+    await Self.within("cycle 2 applied") { await s.cyclesCompleted(reach: 2) }
+    let committed = await s.committedTextForTests
+    #expect(committed == "Hello world. Thank you.", "committed=\(committed)")
+    // A 22 s capture: the loop's untrimmed windows committed the ghost over the silent tail,
+    // and retention scrolls it out of the buffer before stop.
+    audio.set(Self.voiced(4) + Self.silence(18))
+    let result = await s.finalize(finalSamples: [], speechSegments: [])
+    #expect(result.accepted)
+    #expect(result.text == "Hello world.", "the committed tail ghost is gone")
+    #expect(d.callSampleCounts.count == 3, "two loop decodes and one trimmed final decode")
+    #expect(d.callSampleCounts.last == 48_000, "trimmed to last speech end 2 s + 1.0 s")
+    #expect(spans.calls.last?.samples == 48_000)
+    #expect(spans.calls.last?.spans == [0..<32_000], "spans on the trimmed input's timeline")
+  }
+
+  @Test("span support drops units past last speech + 1.0 s and a mid-take segment over a pause")
+  func spanSupportMask() {
+    // Speech 0-2 s and 4-5 s; the 2-4 s gap is a pause.
+    let spans = [0..<32_000, 64_000..<80_000]
+    let realEnd = TranscribeCppRollingSession.trimEndSample(spans: spans, count: 100_000)
+    #expect(realEnd == 96_000, "last speech end 5 s + 1.0 s")
+    let units = [
+      Self.timedUnit(" Hello", 0, 1.8),
+      Self.timedUnit(" world.", 1.8, 2.0),
+      Self.timedUnit(" Thank", 2.5, 2.8),
+      Self.timedUnit(" you.", 2.8, 3.5),
+      Self.timedUnit(" Next", 4.0, 5.0),
+      Self.timedUnit(" Bye.", 5.2, 6.2),
+      Self.timedUnit(" Ghost.", 5.5, 6.5),
+    ]
+    let keep = TranscribeCppRollingSession.supportMask(
+      units, realEndSample: realEnd, spans: spans)
+    #expect(keep == [true, true, false, false, true, false, false])
+    // The opening group always stays, so a release is never emptied.
+    let alone = [Self.timedUnit(" First.", 2.5, 3.5)]
+    #expect(TranscribeCppRollingSession.supportMask(alone, realEndSample: realEnd, spans: spans) == [true])
+  }
+
+  @Test("a mid-take ghost over a pause is dropped and a genuine thank-you on speech is kept")
+  func spanSupportKeepsGenuineThankYou() {
+    let spans = [0..<32_000, 64_000..<80_000]
+    let realEnd = TranscribeCppRollingSession.trimEndSample(spans: spans, count: 100_000)
+    let midGhost = [
+      (start: Float(0), end: Float(2), text: " Hello there."),
+      (start: Float(2.5), end: Float(3.5), text: " Thank you."),
+      (start: Float(4), end: Float(5), text: " Goodbye now."),
+    ]
+    let kept = TranscribeCppRollingSession.keptSegments(
+      midGhost, realEndSample: realEnd, spans: spans)
+    #expect(kept.map(\.text) == [" Hello there.", " Goodbye now."])
+
+    let genuine = [
+      (start: Float(0), end: Float(2), text: " I hope you have a great day."),
+      (start: Float(2.1), end: Float(2.9), text: " Thank you."),
+    ]
+    let keptGenuine = TranscribeCppRollingSession.keptSegments(
+      genuine, realEndSample: 48_000, spans: [0..<32_000])
+    #expect(keptGenuine.map(\.text) == [" I hope you have a great day.", " Thank you."])
+  }
+
+  @Test("with spans and a short silent tail, the caught-up release still decodes nothing")
+  func spanCaughtUpRelease() async {
+    let d = ScriptedDecoder([
+      [Self.native(0, 1500, " Turn left at"), Self.native(1500, 2000, " the light")],
+      [Self.native(0, 1500, " Turn left at"), Self.native(1500, 2000, " the light.")],
+    ])
+    let audio = Audio()
+    audio.set(Self.voiced(2) + Self.silence(0.5))
+    let s = Self.spanSession(d.decode, spans: { _ in [0..<40_000] })
+    await s.start(audioSamplesProvider: audio.provider)
+    await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+    audio.set(Self.voiced(2) + Self.silence(1.5))
+    await Self.within("cycle 2 applied") { await s.cyclesCompleted(reach: 2) }
+    let result = await s.finalize(finalSamples: [], speechSegments: [])
+    #expect(result.accepted)
+    #expect(result.text == "Turn left at the light.")
+    #expect(result.tailDecodeMs == 0)
+    #expect(d.callSampleCounts.count == 2, "caught up: no flush decode")
+  }
+
+  @Test("the flush decode receives the capture's spans shifted onto the window")
+  func spanFlushPassesSpans() async {
+    let d = ScriptedDecoder(runs: [
+      TranscribeCppRunResult(
+        text: " One", detectedLanguage: nil,
+        segments: [Self.native(0, 1000, " One")]),
+      Self.filtered(
+        [Self.native(0, 1000, " One"), Self.native(1000, 2000, " two")], dropped: 1),
+    ])
+    let spans = SpanCalls()
+    let audio = Audio()
+    audio.set(Self.voiced(2) + Self.silence(0.5))
+    let s = Self.spanSession(
+      d.decode, spans: { _ in [0..<40_000] },
+      decodeWithSpans: { samples, speechSpans in
+        spans.record(samples: samples.count, spans: speechSpans)
+        return try await d.decode(samples)
+      })
+    await s.start(audioSamplesProvider: audio.provider)
+    await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+    // Fresh speech to the stop, under the 1 s loop gate: finalize must flush.
+    audio.set(Self.voiced(2.9))
+    let result = await s.finalize(finalSamples: [], speechSegments: [])
+    #expect(result.accepted)
+    #expect(result.text == "One two")
+    #expect(result.silentTailDropped == 1)
+    #expect(d.callSampleCounts.count == 2, "one loop decode and one span-aware flush decode")
+    #expect(spans.calls.count == 1, "the flush used the span-aware decode")
+    #expect(spans.calls.first?.samples == 46_400, "the whole retained window")
+    #expect(spans.calls.first?.spans == [0..<40_000])
+  }
+
+  @Test("window spans are shifted and clamped to the window")
+  func shiftedSpansForWindow() {
+    let shifted = TranscribeCppRollingSession.shiftedSpans(
+      [100..<200, 300..<400], by: -150, sampleCount: 300)
+    #expect(shifted == [0..<50, 150..<250])
+    #expect(TranscribeCppRollingSession.shiftedSpans([100..<200], by: -500, sampleCount: 300).isEmpty)
+  }
+
+  @Test("a failing or empty detector fails open: today's release unchanged")
+  func spanDetectorFailsOpen() async {
+    for mode in 0..<2 {
+      let d = ScriptedDecoder([
+        [Self.native(0, 1500, " Turn left at"), Self.native(1500, 2000, " the light")],
+        [Self.native(0, 1500, " Turn left at"), Self.native(1500, 2000, " the light.")],
+      ])
+      let audio = Audio()
+      audio.set(Self.voiced(2) + Self.silence(0.5))
+      let s = Self.spanSession(
+        d.decode,
+        spans: { _ in
+          if mode == 0 { throw SpanError() }
+          return []
+        })
+      await s.start(audioSamplesProvider: audio.provider)
+      await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+      audio.set(Self.voiced(2) + Self.silence(1.6))
+      await Self.within("cycle 2 applied") { await s.cyclesCompleted(reach: 2) }
+      let result = await s.finalize(finalSamples: [], speechSegments: [])
+      #expect(result.accepted)
+      #expect(result.text == "Turn left at the light.")
+      #expect(result.tailDecodeMs == 0)
+      #expect(d.callSampleCounts.count == 2, "no span decode, no flush decode")
+    }
+  }
+
+  @Test("a detector cancellation releases nothing")
+  func spanDetectorCancellationPropagates() async {
+    let d = ScriptedDecoder([
+      [Self.native(0, 1500, " Turn left at"), Self.native(1500, 2000, " the light")],
+    ])
+    let audio = Audio()
+    audio.set(Self.voiced(2) + Self.silence(0.5))
+    let s = Self.spanSession(d.decode, spans: { _ in throw CancellationError() })
+    await s.start(audioSamplesProvider: audio.provider)
+    await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+    let result = await s.finalize(finalSamples: [], speechSegments: [])
+    #expect(result.accepted == false)
+    #expect(result.text == nil)
+    #expect(result.strategy == "streaming_cancelled")
+  }
+
+  @Test("an unsupported-only trimmed decode falls back rather than ship it")
+  func spanTrimmedTailNeverEmpties() async {
+    let d = ScriptedDecoder([
+      [Self.native(0, 1800, " Hello world."), Self.native(2000, 2900, " Thank you.")],
+      [Self.native(0, 1800, " Hello world."), Self.native(2000, 2900, " Thank you.")],
+      [Self.native(2900, 3000, " Thank you.")],
+    ])
+    let audio = Audio()
+    audio.set(Self.voiced(3))
+    let s = Self.spanSession(d.decode, spans: { _ in [0..<32_000] })
+    await s.start(audioSamplesProvider: audio.provider)
+    await Self.within("cycle 1 applied") { await s.cyclesCompleted(reach: 1) }
+    audio.set(Self.voiced(4))
+    await Self.within("cycle 2 applied") { await s.cyclesCompleted(reach: 2) }
+    audio.set(Self.voiced(4) + Self.silence(18))
+    let result = await s.finalize(finalSamples: [], speechSegments: [])
+    #expect(result.accepted == false)
+    #expect(result.strategy == "streaming_buffer_empty_fallback")
+  }
+
   @Test(
     "an empty or failed flush is not accepted, even with a committed prefix, so the adapter re-transcribes",
     arguments: [false, true])
