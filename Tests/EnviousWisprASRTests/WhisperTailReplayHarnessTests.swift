@@ -70,6 +70,19 @@ private enum TailReplayConfig {
   /// `spanAudit` test runs the app detector on every manifest clip and writes it to
   /// `EW_TAIL_SPANS_OUT`.
   static var spansOnly: Bool { env["EW_TAIL_SPANS_ONLY"] == "1" }
+  /// Rolling arm pacing: the loop cadence in milliseconds (live: 1000). The provider reveals
+  /// one 1 s block per pull, so a short cadence replays the same one-decode-per-second-of-audio
+  /// sequence without waiting real seconds.
+  static var rollingCadenceMs: Int {
+    Int(env["EW_TAIL_ROLLING_CADENCE_MS"] ?? "") ?? (rollingRealtime ? 1000 : 5)
+  }
+  /// Real-time pacing: the provider reveals audio by wall-clock elapsed time (16 kHz) and the
+  /// loop runs at the live 1 s cadence, so the replay pulls audio at the live loop's real
+  /// intervals (sleep overshoot and decode time included). Slow: one clip takes its duration.
+  static var rollingRealtime: Bool { env["EW_TAIL_ROLLING_REALTIME"] == "1" }
+  /// Optional fixed new-audio block for pacing experiments (nil: live-faithful cadence plus
+  /// measured decode time, or wall-clock time under `rollingRealtime`).
+  static var rollingFixedChunk: Int? { Int(env["EW_TAIL_ROLLING_FIXED_CHUNK"] ?? "") }
   /// The approved #3705 turbo Q8_0 (the real-boundary fixture's identity).
   static let turboDigest = "b2e30cc286bc9f3aba4db9099fc7403543497c05ce7100d0d83091ddfd25a183"
   static let repoRoot = URL(filePath: #filePath).deletingLastPathComponent()
@@ -98,6 +111,8 @@ private struct CountingReplayDriver: WhisperExecutorDriving {
   typealias Handle = TranscribeCppExecutor.ModelHandle
   let live = LiveWhisperExecutorDriver()
   let entries = OSAllocatedUnfairLock(initialState: 0)
+  /// Duration of the most recent native decode, read by the rolling arm's progressive provider.
+  let lastDecodeSeconds = OSAllocatedUnfairLock(initialState: 0.0)
   /// JSON lines, one per native call (Data is Sendable; dictionaries of Any are not).
   let traces = OSAllocatedUnfairLock(initialState: [Data]())
 
@@ -114,9 +129,12 @@ private struct CountingReplayDriver: WhisperExecutorDriving {
     onInferenceEntered: (@Sendable () -> Void)?, onProgress: (@Sendable (Int64, Int64) -> Void)?
   ) async throws -> TranscribeCppRunResult {
     entries.withLock { $0 += 1 }
+    let started = ContinuousClock.now
     let result = try await live.transcribe(
       handle, samples: samples, language: language, lane: lane,
       onInferenceEntered: onInferenceEntered, onProgress: onProgress)
+    let seconds = Double((ContinuousClock.now - started) / .microseconds(1)) / 1_000_000
+    lastDecodeSeconds.withLock { $0 = seconds }
     if TailReplayConfig.env["EW_TAIL_TRACE"] != nil {
       let line = try JSONSerialization.data(withJSONObject: [
         "inputSha256": replaySHA(samples), "inputSamples": samples.count,
@@ -135,6 +153,64 @@ private struct CountingReplayDriver: WhisperExecutorDriving {
 }
 
 private struct ReplayDetectorError: Error {}
+
+/// Progressive audio for the rolling arm, matching how the live app's `streamingPCM` grows
+/// between two loop pulls. The live loop sleeps its 1 s cadence, pulls, decodes, and only then
+/// sleeps again, so consecutive pulls are one cadence plus the previous decode's duration
+/// apart. Each pull here reveals that much audio: the first pull reveals the first cadence
+/// second, and every later pull reveals one cadence second plus the duration of the decode
+/// that just ran (measured by the driver). Revealing is tied to the pull, not to wall time, so
+/// a short test cadence replays the same decode sequence without waiting real seconds. The
+/// last pull is capped at the clip end; a final block under the loop's 1 s new-audio gate is
+/// left to finalize, exactly as live.
+private final class RollingAudio: @unchecked Sendable {
+  static let sampleRate = 16_000
+  private let lock = NSLock()
+  private let samples: [Float]
+  private let decodeSeconds: @Sendable () -> Double
+  private let fixedChunk: Int?
+  private let realtime: Bool
+  private let started: ContinuousClock.Instant
+  private var revealed = 0
+  private var pulls = 0
+  private var lastDecodeMark = 0
+  private var fullRevealTotal = 0
+  init(
+    _ samples: [Float], fixedChunk: Int? = nil, realtime: Bool = false,
+    decodeSeconds: @escaping @Sendable () -> Double
+  ) {
+    self.samples = samples
+    self.fixedChunk = fixedChunk
+    self.realtime = realtime
+    self.decodeSeconds = decodeSeconds
+    self.started = ContinuousClock.now
+  }
+  var provider: @Sendable () async -> (samples: [Float], count: Int) {
+    { [self] in
+      lock.withLock {
+        if realtime {
+          let elapsed = Double((ContinuousClock.now - started) / .microseconds(1)) / 1_000_000
+          revealed = min(samples.count, max(revealed, Int(elapsed * Double(Self.sampleRate))))
+        } else {
+          let delta =
+            pulls == 0
+            ? Self.sampleRate
+            : (fixedChunk
+              ?? Self.sampleRate + Int((decodeSeconds() * Double(Self.sampleRate)).rounded()))
+          revealed = min(samples.count, revealed + delta)
+        }
+        pulls += 1
+        if revealed - lastDecodeMark >= Self.sampleRate {
+          fullRevealTotal += 1
+          lastDecodeMark = revealed
+        }
+        return (Array(samples[0..<revealed]), revealed)
+      }
+    }
+  }
+  var isComplete: Bool { lock.withLock { revealed >= samples.count } }
+  var fullReveals: Int { lock.withLock { fullRevealTotal } }
+}
 
 /// Live dictation shape: the capture VAD (`SilenceDetector` with the app's shipped defaults:
 /// 1.5 s silence timeout, sensitivity 0.5, energy gate on) produces the `speechSegments` the
@@ -231,9 +307,10 @@ struct WhisperTailReplayHarnessTests {
     let arms = TailReplayConfig.arms
     let usesMeeting = arms.contains("meeting")
     let dictationArms = ["dictation", "dictation_before"].filter { arms.contains($0) }
+    let rollingArms = ["rolling", "rolling_before"].filter { arms.contains($0) }
     let usesDictation = !dictationArms.isEmpty
     let session: TranscribeCppSession? =
-      arms.contains(where: { $0 != "dictation" && $0 != "dictation_before" })
+      arms.contains(where: { !["dictation", "dictation_before", "rolling", "rolling_before"].contains($0) })
       ? try TranscribeCppSession(modelPath: TailReplayConfig.modelPath) : nil
     defer { session?.close() }
     FileManager.default.createFile(atPath: TailReplayConfig.outPath, contents: nil)
@@ -280,18 +357,23 @@ struct WhisperTailReplayHarnessTests {
     var dictationBackends: [String: TranscribeCppWhisperBackend<CountingReplayDriver>] = [:]
     var dictationDrivers: [String: CountingReplayDriver] = [:]
     var dictationSpanID: [String: OSAllocatedUnfairLock<String?>] = [:]
+    // Rolling dictation backends, one per rolling arm: the real production rolling session
+    // (`TranscribeCppRollingSession`) vended by `makeStreamingSession` for a locked language.
+    var rollingBackends: [String: TranscribeCppWhisperBackend<CountingReplayDriver>] = [:]
+    var rollingDrivers: [String: CountingReplayDriver] = [:]
     // Live capture VAD: the dictation SilenceDetector with the app's shipped defaults, one per
-    // dictation arm, run over each clip before the decode. Its segments are the speechSegments
-    // live dictation passes in TranscriptionOptions.
+    // detector arm, run over each clip before the decode. Its segments are the speechSegments
+    // live dictation passes in TranscriptionOptions and the adapter's batch fallback shape.
     var captureVADs: [String: SilenceDetector] = [:]
+    let detectorArms = dictationArms + rollingArms
     // The loaded model is freed on every exit: a failed clip, an error or a cancellation.
     try await ReplayCleanup.run({
-    if usesDictation {
+    if !detectorArms.isEmpty {
       let bundle = try pinnedVADBundle()
       // Shipped dictation VAD defaults (`SettingsDefaultValues`: 1.5 s silence timeout,
       // sensitivity 0.5, energy gate on). The ASR test target does not link Services.
       let captureVADConfig = SmoothedVADConfig.fromSensitivity(0.5, energyGate: true)
-      for arm in dictationArms {
+      for arm in detectorArms {
         let replayDriver = CountingReplayDriver()
         let backend = TranscribeCppWhisperBackend(
           driver: replayDriver, modelVariant: "whisper-turbo",
@@ -321,15 +403,26 @@ struct WhisperTailReplayHarnessTests {
             }
             return spans
           }
+        } else if arm == "rolling" {
+          // The app's pinned Silero detector, on the full capture, at finalize.
+          await backend.setMeetingSpeechSpans { samples in
+            try await MeetingSpeechDetector.spans(in: samples, modelBundle: bundle)
+          }
         } else {
-          // Fail open: batchSpeechSpans returns nil, giving the untrimmed decode and RMS rule.
+          // dictation_before and rolling_before: fail open (no spans), today's release unchanged.
           await backend.setMeetingSpeechSpans { _ in throw ReplayDetectorError() }
         }
         try await backend.prepare()
         try #require(await backend.isReady)
-        dictationBackends[arm] = backend
-        dictationDrivers[arm] = replayDriver
-        let captureVAD = SilenceDetector(silenceTimeout: 1.5, vadConfig: captureVADConfig)
+        if dictationArms.contains(arm) {
+          dictationBackends[arm] = backend
+          dictationDrivers[arm] = replayDriver
+        } else {
+          rollingBackends[arm] = backend
+          rollingDrivers[arm] = replayDriver
+        }
+        let captureVAD = SilenceDetector(
+          silenceTimeout: 1.5, vadConfig: captureVADConfig, modelBundle: bundle)
         try await captureVAD.prepare()
         captureVADs[arm] = captureVAD
       }
@@ -404,6 +497,74 @@ struct WhisperTailReplayHarnessTests {
             rows += 1
             continue
           }
+          if (arm == "rolling" || arm == "rolling_before"), let backend = rollingBackends[arm],
+            let replayDriver = rollingDrivers[arm], let captureVAD = captureVADs[arm]
+          {
+            let nativeBefore = replayDriver.entries.withLock { $0 }
+            let start = ContinuousClock.now
+            // Live-app rolling shape: locked language "en", the backend's own
+            // makeStreamingSession (a TranscribeCppRollingSession), a provider that reveals
+            // the clip in 1 s blocks per pull, then stop and finalize.
+            let language = item.language ?? "en"
+            let options = TranscriptionOptions(
+              language: language, enableTimestamps: true, speechSegments: [])
+            let occupancy = await MainActor.run { VendorDecodeOccupancy() }
+            guard
+              let vendored = await backend.makeStreamingSession(
+                options: options, vendorDecodeOccupancy: occupancy, onDecode: nil,
+                cadence: .milliseconds(TailReplayConfig.rollingCadenceMs)),
+              let rolling = vendored as? TranscribeCppRollingSession
+            else {
+              Issue.record("\(item.id): makeStreamingSession vended no rolling session")
+              continue
+            }
+            let audio = RollingAudio(
+              samples, fixedChunk: TailReplayConfig.rollingFixedChunk,
+              realtime: TailReplayConfig.rollingRealtime
+            ) {
+              replayDriver.lastDecodeSeconds.withLock { $0 }
+            }
+            await rolling.start(audioSamplesProvider: audio.provider)
+            while !audio.isComplete { try? await Task.sleep(for: .milliseconds(2)) }
+            let reveals = audio.fullReveals
+            if reveals > 0 { await rolling.cyclesCompleted(reach: reveals) }
+            await rolling.noteStopRequested()
+            let result = await rolling.finalize(finalSamples: [], speechSegments: [])
+            let ms = Double((ContinuousClock.now - start) / .microseconds(1)) / 1000
+            var row: [String: Any] = [
+              "id": item.id, "arm": arm, "rep": rep, "ms": ms, "inputSamples": samples.count,
+              "text": result.text ?? "",
+              "accepted": result.accepted, "strategy": result.strategy,
+              "silentTailDropped": result.silentTailDropped.map { $0 as Any } ?? NSNull(),
+              "decodeCount": result.decodeCount, "samplesCovered": result.samplesCovered,
+              "tailDecodeMs": result.tailDecodeMs, "totalDecodeTimeMs": result.totalDecodeTimeMs,
+              "stopWhileDecodeInFlight": result.stopWhileDecodeInFlight,
+              "nativeCalls": replayDriver.entries.withLock { $0 } - nativeBefore,
+            ]
+            if TailReplayConfig.env["EW_TAIL_TRACE"] != nil {
+              let traced = try replayDriver.traces.withLock { all -> [Data] in
+                defer { all = [] }
+                return all
+              }.map { try JSONSerialization.jsonObject(with: $0) }
+              row["nativeTrace"] = traced
+            }
+            if !result.accepted {
+              // The production adapter's clean batch fallback over the capture with the capture
+              // VAD's speechSegments (the fixed batch path), recorded beside the rolling result.
+              let speechSegments = await replayCaptureSegments(samples, detector: captureVAD)
+              let fallbackOptions = TranscriptionOptions(
+                language: language, enableTimestamps: true, speechSegments: speechSegments)
+              let fallback = try await backend.transcribe(
+                audioSamples: samples, options: fallbackOptions, onInferenceEntered: nil)
+              row["fallbackText"] = fallback.text
+              row["fallbackSilentTailDropped"] =
+                fallback.silentTailDropped.map { $0 as Any } ?? NSNull()
+              row["fallbackNativeCalls"] = replayDriver.entries.withLock { $0 } - nativeBefore
+            }
+            out.write(try JSONSerialization.data(withJSONObject: row) + Data("\n".utf8))
+            rows += 1
+            continue
+          }
           let input = shape(samples, arm: arm)
           let start = ContinuousClock.now
           let result = try session!.run(samples: input, language: item.language)
@@ -443,6 +604,7 @@ struct WhisperTailReplayHarnessTests {
     }, finally: {
       await engine?.unload()
       for backend in dictationBackends.values { await backend.unload() }
+      for backend in rollingBackends.values { await backend.unload() }
     })
     #expect(!manifest.isEmpty)
     // Fails loudly on any silently skipped decode.

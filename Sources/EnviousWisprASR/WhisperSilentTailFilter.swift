@@ -156,32 +156,9 @@ enum WhisperSilentTailFilter {
     /// nil for invalid times (never evidence either way).
     func lacksSpeechSupport(_ segment: TranscribeCppSegment) -> Bool? {
       guard segment.startMs >= 0, segment.endMs >= segment.startMs else { return nil }
-      let start = Double(segment.startMs) + offsetMs
-      let end = Double(segment.endMs) + offsetMs
-      // Rule a: it starts in the padding (at or after the real end minus the tolerance), so
-      // only synthetic silence is under its start. No voicing requirement.
-      if start >= endMs - afterEndToleranceMs { return true }
-      // Rule b: its span widened by the margin on both sides overlaps too little speech. Only
-      // the decoded real audio (segmentOffsetSamples..<realEndSample) can support it: speech
-      // outside that interval was not given to the decoder, so it cannot support a tail.
-      let widenedLower = max(start - marginMs, offsetMs)
-      let widenedUpper = min(end + marginMs, endMs)
-      let overlapMs =
-        Double(speechSamples(in: speechSpans, overMs: widenedLower..<widenedUpper)) / sampleRate
-        * 1000
-      if overlapMs < v2MinSpeechOverlapMs { return true }
-      // Rule c: it runs well past the real end (the whole-window ghost) and the speech covers
-      // under the minimum share of the part that lies inside the real audio.
-      if end > endMs + v2LateEndMs {
-        let inRangeMs = max(0, min(end, endMs) - max(0, start))
-        let coverage =
-          inRangeMs > 0
-          ? Double(speechSamples(in: speechSpans, overMs: max(0, start)..<min(endMs, end)))
-            / sampleRate * 1000 / inRangeMs
-          : 0
-        if coverage < v2MinCoverage { return true }
-      }
-      return false
+      return Self.lacksSpeechSupport(
+        startMs: Double(segment.startMs) + offsetMs, endMs: Double(segment.endMs) + offsetMs,
+        decodedStartMs: offsetMs, realEndMs: endMs, speechSpans: speechSpans)
     }
 
     var segments = run.segments
@@ -206,6 +183,50 @@ enum WhisperSilentTailFilter {
         completion: run.completion),
       dropped
     )
+  }
+
+  /// Whether a segment at `startMs..<endMs` (on the same timeline as `realEndMs` and
+  /// `speechSpans`) lacks speech support under the VAD tail filter v2 rules a, b and c. nil for
+  /// invalid times (never evidence either way). Shared with the rolling dictation session, so
+  /// its committed and flush segments are judged by the same rules as a batch decode's trailing
+  /// segments. `decodedStartMs` is where the decoder's real audio began (speech outside it was
+  /// not given to the decoder, so it cannot support a segment).
+  static func lacksSpeechSupport(
+    startMs: Double, endMs: Double, decodedStartMs: Double, realEndMs: Double,
+    speechSpans: [Range<Int>]
+  ) -> Bool? {
+    guard startMs >= 0, endMs >= startMs else { return nil }
+    // Rule a: it starts in the padding (at or after the real end minus the tolerance), so
+    // only synthetic silence is under its start. No voicing requirement.
+    if startMs >= realEndMs - afterEndToleranceMs { return true }
+    // Rule b: its span widened by the margin on both sides overlaps too little speech. Only
+    // the decoded real audio can support it.
+    let widenedLower = max(startMs - marginMs, decodedStartMs)
+    let widenedUpper = min(endMs + marginMs, realEndMs)
+    let overlapMs =
+      Double(speechSamples(in: speechSpans, overMs: widenedLower..<widenedUpper)) / sampleRate
+      * 1000
+    if overlapMs < v2MinSpeechOverlapMs { return true }
+    // Rule c: it runs well past the real end (the whole-window ghost) and the speech covers
+    // under the minimum share of the part that lies inside the real audio.
+    if endMs > realEndMs + v2LateEndMs {
+      let inRangeMs = max(0, min(endMs, realEndMs) - max(0, startMs))
+      let coverage =
+        inRangeMs > 0
+        ? Double(speechSamples(in: speechSpans, overMs: max(0, startMs)..<min(realEndMs, endMs)))
+          / sampleRate * 1000 / inRangeMs
+        : 0
+      if coverage < v2MinCoverage { return true }
+    }
+    return false
+  }
+
+  /// Speech spans clamped to `sampleCount`, empty ones dropped, sorted by start. Empty means
+  /// no usable speech.
+  static func clampedSpeechSpans(_ spans: [Range<Int>], sampleCount: Int) -> [Range<Int>] {
+    let bounds = 0..<sampleCount
+    return spans.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty }
+      .sorted { $0.lowerBound < $1.lowerBound }
   }
 
   /// Full-capture sample indices covered by any speech span inside `rangeMs` (a range in
